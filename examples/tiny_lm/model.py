@@ -110,8 +110,9 @@ class TinyLMRunner:
                 out = self.forward(next_tok, state, logits_for="last")
                 next_tok = out.argmax(dim=-1, keepdim=True)
 
-        step.reset = reset  # type: ignore[attr-defined]
-        return step
+        step_obj: Any = step
+        step_obj.reset = reset
+        return step_obj
 
     @torch.inference_mode()
     def generate(self, prompt_ids: list[int], max_tokens: int = 32, temperature: float = 0.0) -> list[int]:

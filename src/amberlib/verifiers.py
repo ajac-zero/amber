@@ -12,6 +12,7 @@ Modes (always computed and reported together; the caller selects which gates acc
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -32,9 +33,9 @@ class BitExactVerifier:
 
         finite = all(bool(torch.isfinite(c).all()) for c in cand)
         same_len = len(ref) == len(cand)
-        exact = bool(finite and same_len and all(torch.equal(r, c) for r, c in zip(ref, cand)))
+        exact = bool(finite and same_len and all(torch.equal(r, c) for r, c in zip(ref, cand, strict=False)))
         max_abs = max(
-            (float((r - c).abs().max()) for r, c in zip(ref, cand) if r.is_floating_point()), default=0.0
+            (float((r - c).abs().max()) for r, c in zip(ref, cand, strict=False) if r.is_floating_point()), default=0.0
         )
         return Verdict(exact, {"finite": finite, "bit_exact": exact, "max_abs": max_abs})
 
@@ -54,7 +55,7 @@ class ToleranceVerifier:
 
         finite = all(bool(torch.isfinite(c).all()) for c in cand)
         scaled = 0.0
-        for r, c in zip(ref, cand):
+        for r, c in zip(ref, cand, strict=False):
             d = (r.float() - c.float()).abs()
             if scale is not None:
                 d = d / scale.to(d.device).float()
@@ -179,7 +180,10 @@ class CorpusNLLVerifier:
             cm = cand_report.get(mode)
             if not isinstance(rm, dict) or not isinstance(cm, dict):
                 return self._fail(f"missing_mode_{mode}")
-            if int(rm.get("total_scored_tokens", -1)) != int(cm.get("total_scored_tokens", -2)) or int(cm.get("total_scored_tokens", 0)) <= 0:
+            if (
+                int(rm.get("total_scored_tokens", -1)) != int(cm.get("total_scored_tokens", -2))
+                or int(cm.get("total_scored_tokens", 0)) <= 0
+            ):
                 return self._fail(f"token_count_mismatch_{mode}")
             r_docs = rm.get("per_doc_nll") or {}
             c_docs = cm.get("per_doc_nll") or {}
@@ -198,7 +202,7 @@ class CorpusNLLVerifier:
                 if int(rd["tokens"]) != int(cd["tokens"]) or rd["domain"] != cd["domain"]:
                     return self._fail(f"doc_shape_mismatch_{mode}_{doc_id}")
                 d_val = float(cd["nll"]) - float(rd["nll"])
-                if not (d_val == d_val) or abs(d_val) == float("inf"):
+                if not math.isfinite(d_val):
                     return self._fail(f"non_finite_doc_nll_{mode}_{doc_id}")
                 toks = int(rd["tokens"])
                 dom = str(rd["domain"])
@@ -257,7 +261,9 @@ class CorpusNLLVerifier:
                 reasons.append("missing_state_sensitivity")
             else:
                 if float(ss.get("wrong_prefix_delta", -1.0)) < self.min_wrong_prefix_nll_increase:
-                    reasons.append(f"wrong_prefix_delta({ss.get('wrong_prefix_delta')}<{self.min_wrong_prefix_nll_increase})")
+                    reasons.append(
+                        f"wrong_prefix_delta({ss.get('wrong_prefix_delta')}<{self.min_wrong_prefix_nll_increase})"
+                    )
                 if float(ss.get("zero_state_delta", -1.0)) < self.min_zero_state_nll_shift:
                     reasons.append(f"zero_state_delta({ss.get('zero_state_delta')}<{self.min_zero_state_nll_shift})")
 

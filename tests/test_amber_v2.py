@@ -16,6 +16,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -58,7 +59,7 @@ class _FakeTensor:
                 return [self._zip(fn, a[0], y) for y in b]
             if len(b) == 1 and len(a) > 1:
                 return [self._zip(fn, x, b[0]) for x in a]
-            return [self._zip(fn, x, y) for x, y in zip(a, b)]
+            return [self._zip(fn, x, y) for x, y in zip(a, b, strict=False)]
         if isinstance(a, list):
             return [self._zip(fn, x, b) for x in a]
         if isinstance(b, list):
@@ -155,6 +156,7 @@ class _FakeTensor:
 
     def sum(self, dim=None):
         if dim == -1:
+
             def red(x):
                 if isinstance(x, list) and x and not isinstance(x[0], list):
                     return sum(x)
@@ -165,6 +167,7 @@ class _FakeTensor:
 
     def any(self, dim=None):
         if dim == -1:
+
             def red(x):
                 if isinstance(x, list) and x and not isinstance(x[0], list):
                     return any(x)
@@ -188,16 +191,16 @@ def _logsumexp(t: _FakeTensor, dim: int = -1, keepdim: bool = False) -> _FakeTen
 
 
 def _make_fake_torch() -> types.ModuleType:
-    mod = types.ModuleType("torch")
-    mod.equal = lambda a, b: a._data == b._data  # type: ignore[attr-defined]
-    mod.isfinite = lambda a: _FakeTensor(a._map(lambda v: math.isfinite(float(v))), is_float=False)  # type: ignore[attr-defined]
-    mod.logsumexp = _logsumexp  # type: ignore[attr-defined]
-    mod.where = lambda cond, x, y: _FakeTensor(  # type: ignore[attr-defined]
+    mod: Any = types.ModuleType("torch")
+    mod.equal = lambda a, b: a._data == b._data
+    mod.isfinite = lambda a: _FakeTensor(a._map(lambda v: math.isfinite(float(v))), is_float=False)
+    mod.logsumexp = _logsumexp
+    mod.where = lambda cond, x, y: _FakeTensor(
         cond._zip(lambda c, pair: pair[0] if c else pair[1], cond._data, x._zip(lambda a, b: (a, b), x._data, y._data)),
         is_float=True,
     )
-    mod.cuda = types.SimpleNamespace(synchronize=lambda *_a, **_kw: None, is_available=lambda: False)  # type: ignore[attr-defined]
-    mod.FakeTensor = _FakeTensor  # type: ignore[attr-defined]
+    mod.cuda = types.SimpleNamespace(synchronize=lambda *_a, **_kw: None, is_available=lambda: False)
+    mod.FakeTensor = _FakeTensor
     return mod
 
 
@@ -222,11 +225,7 @@ def _make_toy_package_files() -> dict[str, str]:
         "def load_weights(*, checkpoint, cache_dir, device='cpu', manifest=None):\n"
         "    return {'layout': 'baseline', 'delay_scale': 1.0}\n"
     )
-    kernels = (
-        "SLEEP_S = 0.0020\n"
-        "LOGIT_SHIFT = 0.0\n"
-        "GUARD_BROKEN = False\n"
-    )
+    kernels = "SLEEP_S = 0.0020\nLOGIT_SHIFT = 0.0\nGUARD_BROKEN = False\n"
     model = (
         "import time, torch\n"
         "class ToyRunner:\n"
@@ -351,7 +350,11 @@ class AmberV2AgnosticTests(unittest.TestCase):
     def test_live_two_plane_daemon_end_to_end(self):
         """Full end-to-end HTTP test: blank boot -> deploy -> serve -> drift -> target -> eval (A+B) -> promote -> bench -> rollback -> emit."""
         fake_torch = _make_fake_torch()
-        with tempfile.TemporaryDirectory() as td, mock.patch.dict(sys.modules, {"torch": fake_torch}), mock.patch("amberlib.engine.DRIFT_LIMIT_PCT", 25.0):
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.dict(sys.modules, {"torch": fake_torch}),
+            mock.patch("amberlib.engine.DRIFT_LIMIT_PCT", 25.0),
+        ):
             daemon = AmberDaemon(
                 host="127.0.0.1",
                 control_port=0,
@@ -390,7 +393,9 @@ class AmberV2AgnosticTests(unittest.TestCase):
                     )
                     return json.loads(urllib.request.urlopen(req, timeout=5).read())
 
-                r_chat = post_serve("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4})
+                r_chat = post_serve(
+                    "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4}
+                )
                 self.assertIn("layout=baseline", r_chat["choices"][0]["message"]["content"])
 
                 # Send 5 long-context requests to trigger live telemetry drift from uniform (50/50) -> 1024x4!
@@ -498,7 +503,11 @@ class AmberV2AgnosticTests(unittest.TestCase):
 
     def test_strict_base_hash_and_heldout_redaction(self):
         fake_torch = _make_fake_torch()
-        with tempfile.TemporaryDirectory() as td, mock.patch.dict(sys.modules, {"torch": fake_torch}), mock.patch("amberlib.engine.DRIFT_LIMIT_PCT", 25.0):
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.dict(sys.modules, {"torch": fake_torch}),
+            mock.patch("amberlib.engine.DRIFT_LIMIT_PCT", 25.0),
+        ):
             daemon = AmberDaemon(
                 host="127.0.0.1",
                 control_port=0,

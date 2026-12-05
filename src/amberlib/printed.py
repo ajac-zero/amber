@@ -27,16 +27,17 @@ import random
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Callable
+from typing import Any
 
 from .corpus_nll import CorpusSplit, load_corpus_split, score_runner_on_split
 from .verifiers import CorpusNLLVerifier, DistributionVerifier, LogitRegretVerifier
 
 EDITABLE_FILES = ("loader.py", "model.py", "kernels.py")
-REQUIRED_FILES = ("manifest.json",) + EDITABLE_FILES
+REQUIRED_FILES = ("manifest.json", *EDITABLE_FILES)
 BUNDLE_MARKER = "__amber_bundle__"
 VERIFY_STEPS = 12
 TIMED_TOKENS = 128
@@ -62,7 +63,7 @@ def decode_bundle_patch(source: str | None) -> dict[str, str] | None:
         return None
     try:
         obj = json.loads(source)
-    except Exception:  # noqa: BLE001
+    except Exception:
         return None
     if isinstance(obj, dict) and obj.get(BUNDLE_MARKER) is True and isinstance(obj.get("files"), dict):
         files = obj["files"]
@@ -108,10 +109,12 @@ class PrintedPackage:
     def loader_cache_key(self) -> str:
         ckpt = str(self.manifest.get("checkpoint", "unknown"))
         gpu = str(self.manifest.get("target_gpu", "unknown"))
-        h = hashlib.sha256(f"{ckpt}|{gpu}|{sha256_text(self._sources['loader.py'])}".encode("utf-8")).hexdigest()
+        h = hashlib.sha256(f"{ckpt}|{gpu}|{sha256_text(self._sources['loader.py'])}".encode()).hexdigest()
         return h[:16]
 
-    def _exec_module(self, gen_dir: Path, stem: str, gen: int, extra_globals: dict[str, Any] | None = None) -> ModuleType:
+    def _exec_module(
+        self, gen_dir: Path, stem: str, gen: int, extra_globals: dict[str, Any] | None = None
+    ) -> ModuleType:
         path = gen_dir / f"{stem}.py"
         mod_name = f"amber_printed_{self.name.replace('-', '_')}_g{gen}_{stem}"
         spec = importlib.util.spec_from_file_location(mod_name, str(path))
@@ -135,7 +138,9 @@ class PrintedPackage:
             (gen_dir / fname).write_text(sources[fname])
         loader_mod = self._exec_module(gen_dir, "loader", gen)
         kernels_mod = self._exec_module(gen_dir, "kernels", gen)
-        model_mod = self._exec_module(gen_dir, "model", gen, extra_globals={"kernels": kernels_mod, "loader": loader_mod})
+        model_mod = self._exec_module(
+            gen_dir, "model", gen, extra_globals={"kernels": kernels_mod, "loader": loader_mod}
+        )
         return LoadedModules(
             generation=gen,
             loader=loader_mod,
@@ -272,13 +277,15 @@ class PrintedEngineWorkload:
         """Deterministic fallback token prompts when a newly printed package supplies no prompts_path."""
         vocab = int((self.manifest.get("architecture") or {}).get("vocab_size", 32000))
         hi = max(100, min(vocab - 1, 50000))
-        all_splits = ("search", "heldout") + self.guard_splits
+        all_splits = ("search", "heldout", *self.guard_splits)
         for s_idx, split in enumerate(all_splits):
             rng = random.Random(42 + s_idx * 997)
             for ctx, batch in self.keys():
                 if split == "skewed_routing":
                     base = [rng.randint(10, min(200, hi)) for _ in range(16)]
-                    self._prompts[((ctx, batch), split)] = [(base * ((ctx // len(base)) + 1))[:ctx] for _ in range(batch)]
+                    self._prompts[((ctx, batch), split)] = [
+                        (base * ((ctx // len(base)) + 1))[:ctx] for _ in range(batch)
+                    ]
                 else:
                     self._prompts[((ctx, batch), split)] = [
                         [rng.randint(10, hi) for _ in range(ctx)] for _ in range(batch)
@@ -342,7 +349,7 @@ class PrintedEngineWorkload:
 
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
         slot_dir = self.repack_cache_dir / cache_key
         slot_dir.mkdir(parents=True, exist_ok=True)
@@ -353,7 +360,7 @@ class PrintedEngineWorkload:
                 import torch
 
                 device = "cuda" if torch.cuda.is_available() else "cpu"
-            except Exception:  # noqa: BLE001
+            except Exception:
                 device = "cpu"
         weights = self.package.modules.loader.load_weights(
             checkpoint=ckpt,
@@ -365,7 +372,11 @@ class PrintedEngineWorkload:
         return weights
 
     def _uses_resin_engine(self) -> bool:
-        return self.runner is not None and hasattr(self.runner, "_run_cuda_graph") and not hasattr(self.runner, "teacher_forced")
+        return (
+            self.runner is not None
+            and hasattr(self.runner, "_run_cuda_graph")
+            and not hasattr(self.runner, "teacher_forced")
+        )
 
     def _mount_runner(self) -> None:
         if self.engine is not None:
@@ -380,7 +391,8 @@ class PrintedEngineWorkload:
         self.model = getattr(self.runner, "_model", self.runner)
         if self._uses_resin_engine():
             import torch
-            from resin import Engine as ResinEngine
+
+            ResinEngine = importlib.import_module("resin").Engine
 
             orig = self.runner._run_cuda_graph
             vs = self
@@ -422,7 +434,9 @@ class PrintedEngineWorkload:
             return
         spec = self.manifest.get("corpus_splits")
         if not isinstance(spec, dict) or "search" not in spec or "heldout" not in spec:
-            raise ValueError("verifier='corpus_nll' requires manifest['corpus_splits'] with 'search' and 'heldout' paths")
+            raise ValueError(
+                "verifier='corpus_nll' requires manifest['corpus_splits'] with 'search' and 'heldout' paths"
+            )
         shas = self.manifest.get("corpus_sha256") or {}
         expected_v = (self.manifest.get("architecture") or {}).get("vocab_size")
         self._corpus_splits = {}
@@ -473,7 +487,7 @@ class PrintedEngineWorkload:
 
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
 
     # ------------------------------------------------------------------ Two-tier bundle reload
@@ -495,7 +509,9 @@ class PrintedEngineWorkload:
             elif not model_changed:
                 rebind = getattr(self.package.modules.model, "rebind_runner", None)
                 if callable(rebind) and self.runner is not None:
-                    rebind(self.runner, weights=self.weights, kernels=self.package.modules.kernels, manifest=self.manifest)
+                    rebind(
+                        self.runner, weights=self.weights, kernels=self.package.modules.kernels, manifest=self.manifest
+                    )
                     self.model = getattr(self.runner, "_model", self.runner)
                 else:
                     self._mount_runner()
@@ -548,7 +564,7 @@ class PrintedEngineWorkload:
 
                 self._tokenizer = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=True)
                 return self._tokenizer
-            except Exception:  # noqa: BLE001
+            except Exception:
                 return None
         return None
 
@@ -601,7 +617,7 @@ class PrintedEngineWorkload:
 
         # Path 2: Resin Engine serving
         if self.engine is not None:
-            from resin import SamplingParams
+            SamplingParams = importlib.import_module("resin").SamplingParams
 
             self._drain()
             params = SamplingParams(max_output_tokens=max_tokens, temperature=temperature, top_p=1.0)
@@ -669,7 +685,7 @@ class PrintedEngineWorkload:
 
     # ------------------------------------------------------------------ Resin Engine helpers
     def _params(self, n_tokens: int):
-        from resin import SamplingParams
+        SamplingParams = importlib.import_module("resin").SamplingParams
 
         return SamplingParams(max_output_tokens=n_tokens, stop_token_ids=[], temperature=0.0, top_p=1.0)
 
@@ -711,10 +727,7 @@ class PrintedEngineWorkload:
         st = {"active": True, "step": 0, "ref": ref, "argmax": [], "vals": [], "ids": []}
         self._vstate = st
         try:
-            handles = [
-                self.engine.submit(p, sampling_params=self._params(self._verify_steps + 1))
-                for p in prompts
-            ]
+            handles = [self.engine.submit(p, sampling_params=self._params(self._verify_steps + 1)) for p in prompts]
             while self.engine.has_work():
                 self.engine.step()
             for h in handles:
@@ -745,8 +758,9 @@ class PrintedEngineWorkload:
             self._drain()
             self._start_batch(prompts, steps + 3)
 
-        fn.reset = reset
-        return fn
+        fn_obj: Any = fn
+        fn_obj.reset = reset
+        return fn_obj
 
     def recapture(self) -> None:
         if hasattr(self.runner, "recapture"):
@@ -755,7 +769,8 @@ class PrintedEngineWorkload:
         if not self._uses_resin_engine():
             return
         import torch
-        from resin.backend.cuda.graphs import CudaGraphExecutor
+
+        CudaGraphExecutor = importlib.import_module("resin.backend.cuda.graphs").CudaGraphExecutor
 
         self._drain()
         torch.cuda.synchronize(self.runner.device)

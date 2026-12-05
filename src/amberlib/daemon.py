@@ -54,7 +54,7 @@ def _env_info() -> dict[str, Any]:
         try:
             m = __import__(name)
             info[name] = getattr(m, "__version__", "installed")
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
     try:
         import torch
@@ -65,7 +65,7 @@ def _env_info() -> dict[str, Any]:
             free_b, total_b = torch.cuda.mem_get_info(0)
             info["vram_total_gib"] = round(total_b / (1024**3), 2)
             info["vram_free_gib"] = round(free_b / (1024**3), 2)
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     return info
 
@@ -98,7 +98,9 @@ class AmberDaemonState:
         self.workload: PrintedEngineWorkload | None = None
         self.eng: Engine | None = None
         self.prep: dict[str, Any] | None = None
-        self.original_deployment: dict[str, Any] | None = None  # immutable S0 baseline; never overwritten by promote/restart/rollback!
+        self.original_deployment: dict[str, Any] | None = (
+            None  # immutable S0 baseline; never overwritten by promote/restart/rollback!
+        )
         self.active_deployment: dict[str, Any] | None = None
         self.promoted_history: list[dict[str, Any]] = []
         self.promoted_stack: list[dict[str, Any]] = []
@@ -159,7 +161,9 @@ class AmberDaemonState:
             return {
                 "state": "ready",
                 "deployed": self.active_deployment,
-                "original_baseline_revision": self.original_deployment["revision"] if self.original_deployment else None,
+                "original_baseline_revision": self.original_deployment["revision"]
+                if self.original_deployment
+                else None,
                 "source_hash": self.source_hash(),
                 "target_name": self.eng.regime or "uniform",
                 "active_target_weights": self.eng.active_target_weights(),
@@ -187,7 +191,9 @@ class AmberDaemonState:
 
         payload = {
             **self.workload.package.file_hashes(),
-            "manifest.json": hashlib.sha256(json.dumps(self.workload.package.manifest, sort_keys=True).encode("utf-8")).hexdigest(),
+            "manifest.json": hashlib.sha256(
+                json.dumps(self.workload.package.manifest, sort_keys=True).encode("utf-8")
+            ).hexdigest(),
         }
         h = hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
         return h[:12]
@@ -278,7 +284,9 @@ class AmberDaemonState:
                         cs = m.get("corpus_splits")
                         if isinstance(cs, dict):
                             m["corpus_splits"] = {
-                                k: str((src_dir / v).resolve()) if (not Path(v).is_absolute() and (src_dir / v).is_file()) else v
+                                k: str((src_dir / v).resolve())
+                                if (not Path(v).is_absolute() and (src_dir / v).is_file())
+                                else v
                                 for k, v in cs.items()
                             }
                             text = json.dumps(m, indent=2) + "\n"
@@ -291,14 +299,16 @@ class AmberDaemonState:
                 if self.eng is not None:
                     try:
                         self.eng.close()
-                    except Exception:  # noqa: BLE001
+                    except Exception:
                         pass
                     self.eng = None
                     self.workload = None
 
                 w = PrintedEngineWorkload(
                     package_dir=deploy_dir,
-                    repack_cache_dir=self.state_dir / "repack_cache" / json.loads((deploy_dir / "manifest.json").read_text()).get("name", "model"),
+                    repack_cache_dir=self.state_dir
+                    / "repack_cache"
+                    / json.loads((deploy_dir / "manifest.json").read_text()).get("name", "model"),
                 )
                 eng = Engine(w, regime=regime)
                 prep = eng.prepare()
@@ -442,19 +452,20 @@ class AmberDaemonState:
                 if self.eng is not None:
                     try:
                         self.eng.close()
-                    except Exception:  # noqa: BLE001
+                    except Exception:
                         pass
                     self.eng = None
                     self.workload = None
                 try:
                     import gc
+
                     import torch
 
                     gc.collect()
                     if torch.cuda.is_available():
                         torch.cuda.synchronize()
                         torch.cuda.empty_cache()
-                except Exception:  # noqa: BLE001
+                except Exception:
                     pass
                 t0 = time.monotonic()
                 w = PrintedEngineWorkload(
@@ -468,7 +479,7 @@ class AmberDaemonState:
                         eng.rebuild(saved_stack)
                         self.staging_stack = eng.snapshot()
                         self.board["stack"] = list(self.staging_stack)
-                    except Exception:  # noqa: BLE001
+                    except Exception:
                         self.staging_stack = []
                         self.board["stack"] = []
                 if saved_target and saved_target_name != "uniform":
@@ -563,7 +574,7 @@ class AmberDaemonState:
                     rec = self.restart()
                     res["auto_recovered"] = True
                     res["recovery"] = rec
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     res["auto_recovered"] = False
                     res["recovery_error"] = f"{type(exc).__name__}: {exc}"
                 return res
@@ -572,7 +583,17 @@ class AmberDaemonState:
             if self.redact_heldout and res.get("heldout_verdicts") is not None:
                 # Preserve full heldout details in server-side audit log while preventing adaptive overfitting!
                 with open(self.state_dir / "heldout_audit.jsonl", "a") as hf:
-                    hf.write(json.dumps({"ts": int(end_ts), "name": name, "agent": agent_id, "heldout_verdicts": res["heldout_verdicts"]}) + "\n")
+                    hf.write(
+                        json.dumps(
+                            {
+                                "ts": int(end_ts),
+                                "name": name,
+                                "agent": agent_id,
+                                "heldout_verdicts": res["heldout_verdicts"],
+                            }
+                        )
+                        + "\n"
+                    )
                 hv = res["heldout_verdicts"]
                 gate_key = mode if mode in hv else "tolerant"
                 res["heldout_verdicts"] = {
@@ -597,7 +618,9 @@ class AmberDaemonState:
             elif tol_v and not tol_v.get("passed", True) and not failure_reasons:
                 failure_reasons.append("tolerant_failed")
             if guard_v and not guard_v.get("passed", True):
-                g_reasons = guard_v.get("failure_reasons") or ([guard_v["reason"]] if guard_v.get("reason") else ["guard_failed"])
+                g_reasons = guard_v.get("failure_reasons") or (
+                    [guard_v["reason"]] if guard_v.get("reason") else ["guard_failed"]
+                )
                 failure_reasons.extend(f"guard:{r}" for r in g_reasons)
             hv = res.get("heldout_verdicts")
             if res.get("status") == "rejected_heldout":
@@ -605,7 +628,9 @@ class AmberDaemonState:
                     failure_reasons.append("heldout_failed(redacted)")
                 elif isinstance(hv, dict):
                     hv_gate = hv.get(mode if mode in hv else "tolerant") or {}
-                    h_reasons = hv_gate.get("failure_reasons") or ([hv_gate["reason"]] if hv_gate.get("reason") else ["heldout_failed"])
+                    h_reasons = hv_gate.get("failure_reasons") or (
+                        [hv_gate["reason"]] if hv_gate.get("reason") else ["heldout_failed"]
+                    )
                     failure_reasons.extend(f"heldout:{r}" for r in h_reasons)
             timings_ms = {
                 str(t["key"]): round(float(t["median_ms"]), 4)
@@ -745,10 +770,10 @@ class _ControlHTTPServer(ThreadingHTTPServer):
 
 
 class _ControlHandler(BaseHTTPRequestHandler):
-    server: _ControlHTTPServer
+    server: _ControlHTTPServer  # ty: ignore[incompatible-mutable-override]
 
-    def log_message(self, fmt: str, *args: Any) -> None:
-        sys.stderr.write(f"[amberd:ctrl] {fmt % args}\n")
+    def log_message(self, format: str, *args: Any) -> None:
+        sys.stderr.write(f"[amberd:ctrl] {format % args}\n")
         sys.stderr.flush()
 
     def _auth(self) -> bool:
@@ -758,13 +783,21 @@ class _ControlHandler(BaseHTTPRequestHandler):
         _send_json(self, 401, {"error": "unauthorized"})
         return False
 
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         if parsed.path == "/health":
             if self.server.state._reloading:
-                _send_json(self, 503, {"ready": False, "state": "reloading", "deployed": self.server.state.active_deployment is not None})
+                _send_json(
+                    self,
+                    503,
+                    {"ready": False, "state": "reloading", "deployed": self.server.state.active_deployment is not None},
+                )
             else:
-                _send_json(self, 200, {"ready": True, "state": "ready", "deployed": self.server.state.active_deployment is not None})
+                _send_json(
+                    self,
+                    200,
+                    {"ready": True, "state": "ready", "deployed": self.server.state.active_deployment is not None},
+                )
             return
         if not self._auth():
             return
@@ -790,10 +823,10 @@ class _ControlHandler(BaseHTTPRequestHandler):
                 _send_json(self, 200, self.server.state.list_notes(limit=limit, kind=kind))
             else:
                 _send_json(self, 404, {"error": f"unknown route {parsed.path}"})
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             _send_json(self, 500, {"error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()})
 
-    def do_POST(self) -> None:  # noqa: N802
+    def do_POST(self) -> None:
         if not self._auth():
             return
         parsed = urllib.parse.urlsplit(self.path)
@@ -853,7 +886,7 @@ class _ControlHandler(BaseHTTPRequestHandler):
                 _send_json(self, 404, {"error": f"unknown route {parsed.path}"})
                 return
             _send_json(self, 200, out)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             _send_json(self, 500, {"error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()})
 
 
@@ -867,13 +900,13 @@ class _ServingHTTPServer(ThreadingHTTPServer):
 
 
 class _ServingHandler(BaseHTTPRequestHandler):
-    server: _ServingHTTPServer
+    server: _ServingHTTPServer  # ty: ignore[incompatible-mutable-override]
 
-    def log_message(self, fmt: str, *args: Any) -> None:
-        sys.stderr.write(f"[amberd:serve] {fmt % args}\n")
+    def log_message(self, format: str, *args: Any) -> None:
+        sys.stderr.write(f"[amberd:serve] {format % args}\n")
         sys.stderr.flush()
 
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         dep = self.server.state.active_deployment
         if parsed.path == "/health":
@@ -885,12 +918,14 @@ class _ServingHandler(BaseHTTPRequestHandler):
         if parsed.path == "/v1/models":
             data = []
             if dep is not None:
-                data.append({"id": dep["name"], "object": "model", "owned_by": "amberd", "checkpoint": dep["checkpoint"]})
+                data.append(
+                    {"id": dep["name"], "object": "model", "owned_by": "amberd", "checkpoint": dep["checkpoint"]}
+                )
             _send_json(self, 200, {"object": "list", "data": data})
             return
         _send_json(self, 404, {"error": f"unknown route {parsed.path}"})
 
-    def do_POST(self) -> None:  # noqa: N802
+    def do_POST(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         dep = self.server.state.active_deployment
         if dep is None:
@@ -927,7 +962,9 @@ class _ServingHandler(BaseHTTPRequestHandler):
 
             if parsed.path == "/v1/chat/completions":
                 messages = body.get("messages", [])
-                prompt_text = "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages) + "\nassistant:"
+                prompt_text = (
+                    "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages) + "\nassistant:"
+                )
                 res = self.server.state.serve_completion(prompt_text, max_tokens=max_tokens, temperature=temperature)
                 _send_json(
                     self,
@@ -955,7 +992,7 @@ class _ServingHandler(BaseHTTPRequestHandler):
                 return
 
             _send_json(self, 404, {"error": f"unknown route {parsed.path}"})
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             _send_json(self, 500, {"error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()})
 
 
@@ -1011,7 +1048,7 @@ class AmberDaemon:
         if self.state.eng is not None:
             try:
                 self.state.eng.close()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 pass
 
     def serve_forever(self) -> None:
@@ -1053,7 +1090,7 @@ class DaemonClient:
             raw = exc.read().decode("utf-8", errors="replace")
             try:
                 detail = json.loads(raw)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 detail = raw
             raise RuntimeError(f"HTTP {exc.code} from {self.url}{path}: {detail}") from None
         except urllib.error.URLError as exc:
@@ -1078,14 +1115,18 @@ class DaemonClient:
     def get_source(self) -> dict[str, Any]:
         return self._req("GET", "/source")
 
-    def post_note(self, body: str, *, agent: str = "byoa", kind: str = "note", tags: list[str] | None = None) -> dict[str, Any]:
+    def post_note(
+        self, body: str, *, agent: str = "byoa", kind: str = "note", tags: list[str] | None = None
+    ) -> dict[str, Any]:
         return self._req("POST", "/notes", {"body": body, "agent": agent, "kind": kind, "tags": tags or []})
 
     def list_notes(self, *, limit: int = 30, kind: str | None = None) -> list[dict[str, Any]]:
         q = f"?limit={int(limit)}" + (f"&kind={urllib.parse.quote(kind)}" if kind else "")
         return self._req("GET", "/notes" + q)
 
-    def deploy(self, *, files: dict[str, str] | None = None, package_dir: str | None = None, regime: str | None = None) -> dict[str, Any]:
+    def deploy(
+        self, *, files: dict[str, str] | None = None, package_dir: str | None = None, regime: str | None = None
+    ) -> dict[str, Any]:
         return self._req("POST", "/deploy", {"files": files, "package_dir": package_dir, "regime": regime})
 
     def set_target(
@@ -1096,7 +1137,9 @@ class DaemonClient:
         regime: str | None = None,
         name: str | None = None,
     ) -> dict[str, Any]:
-        return self._req("POST", "/target", {"from_telemetry": from_telemetry, "weights": weights, "regime": regime, "name": name})
+        return self._req(
+            "POST", "/target", {"from_telemetry": from_telemetry, "weights": weights, "regime": regime, "name": name}
+        )
 
     def profile(self, key: str | None = None, top: int = 10) -> list[dict[str, Any]]:
         return self._req("POST", "/profile", {"key": key, "top": top})

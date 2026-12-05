@@ -20,6 +20,6 @@ class TrafficRegime:
         total = sum(self.weights.values())
         return round(sum(w * by_key[key_str(k)] for k, w in self.weights.items()) / max(total, 1e-9), 4)
 
-    def l1_distance(self, other: "TrafficRegime") -> float:
+    def l1_distance(self, other: TrafficRegime) -> float:
         keys = set(self.weights) | set(other.weights)
         return round(0.5 * sum(abs(self.weights.get(k, 0.0) - other.weights.get(k, 0.0)) for k in keys), 4)

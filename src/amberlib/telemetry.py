@@ -41,9 +41,7 @@ def _nearest_key(prompt_tokens: int, concurrency: int, keys: list[tuple[int, int
         return f"{ctx_b}x{bat_b}"
     best = min(
         keys,
-        key=lambda kb: (
-            abs(math.log2(c_obs / max(1, kb[0]))) + 1.5 * abs(math.log2(b_obs / max(1, kb[1])))
-        ),
+        key=lambda kb: abs(math.log2(c_obs / max(1, kb[0]))) + 1.5 * abs(math.log2(b_obs / max(1, kb[1]))),
     )
     return f"{best[0]}x{best[1]}"
 
@@ -68,7 +66,7 @@ def _percentile(vals: list[float], pct: float) -> float | None:
     if not vals:
         return None
     s = sorted(vals)
-    idx = min(len(s) - 1, max(0, int(round((pct / 100.0) * (len(s) - 1)))))
+    idx = min(len(s) - 1, max(0, round((pct / 100.0) * (len(s) - 1))))
     return round(s[idx], 3)
 
 
@@ -161,7 +159,11 @@ class TelemetryCollector:
                 outputs.append(s.output_tokens)
                 concs.append(s.concurrency)
             live_dist = _normalize({k: float(v) for k, v in counts.items()})
-            drift = total_variation_distance(live_dist, self._optimized_target) if len(recent) >= self.min_samples_for_drift else 0.0
+            drift = (
+                total_variation_distance(live_dist, self._optimized_target)
+                if len(recent) >= self.min_samples_for_drift
+                else 0.0
+            )
             needs_opt = bool(len(recent) >= self.min_samples_for_drift and drift >= self.drift_threshold)
             return {
                 "window_seconds": win,

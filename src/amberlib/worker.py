@@ -10,8 +10,9 @@ import json
 import os
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 
 class JsonBoard:
@@ -24,7 +25,7 @@ class JsonBoard:
         if self.path.exists():
             try:
                 self._data = json.loads(self.path.read_text())
-            except Exception:  # noqa: BLE001
+            except Exception:
                 self._data = {}
 
     def get(self, key: str, default: Any = None) -> Any:
@@ -46,7 +47,7 @@ def _gpu_name() -> str | None:
 
         if torch.cuda.is_available():
             return torch.cuda.get_device_name(0)
-    except Exception:  # noqa: BLE001
+    except Exception:
         pass
     return None
 
@@ -88,7 +89,7 @@ class AmberService:
         if saved:
             try:
                 self.eng.rebuild(saved)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 self.replay_error = f"{type(exc).__name__}: {exc}"
                 self.board["stack"] = []
         self.boot_seconds = round(time.monotonic() - t0, 1)
@@ -98,17 +99,23 @@ class AmberService:
             self.eng.close()
             self.eng = None
 
+    def _require_eng(self):
+        if self.eng is None:
+            raise RuntimeError("AmberService not booted")
+        return self.eng
+
     def status(self) -> dict[str, Any]:
         with self.lock:
+            eng = self._require_eng()
             return {
                 "plugin": self.plugin,
                 "regime": self.regime or "uniform",
                 "gpu": self.gpu,
                 "boot_seconds": self.boot_seconds,
                 "baseline": self.prep,
-                "incumbent_ms": self.eng.incumbent_ms,
-                "committed": list(self.eng.committed_names),
-                "tolerance_budget": self.eng.inc_budget,
+                "incumbent_ms": eng.incumbent_ms,
+                "committed": list(eng.committed_names),
+                "tolerance_budget": eng.inc_budget,
                 "stack_replayed_from_board": self.replay_error is None and bool(self.board.get("stack")),
                 "replay_error": self.replay_error,
                 "board_entries": len(self.board.get("entries", [])),
@@ -120,25 +127,29 @@ class AmberService:
 
     def reset_board(self) -> dict[str, Any]:
         with self.lock:
+            eng = self._require_eng()
             self.board["entries"] = []
             self.board["stack"] = []
-            self.eng.rebuild([])
-            return {"cleared": True, "incumbent_ms": self.eng.incumbent_ms}
+            eng.rebuild([])
+            return {"cleared": True, "incumbent_ms": eng.incumbent_ms}
 
     def revert(self, name: str) -> dict[str, Any]:
         with self.lock:
-            out = self.eng.revert(name)
-            self.board["stack"] = self.eng.snapshot()
+            eng = self._require_eng()
+            out = eng.revert(name)
+            self.board["stack"] = eng.snapshot()
             return out
 
     def profile(self, key: str | None = None, top: int = 10) -> list[dict[str, Any]]:
         with self.lock:
+            eng = self._require_eng()
             k = tuple(int(x) for x in key.split("x")) if key else None
-            return self.eng.profile(k, top=top)
+            return eng.profile(k, top=top)
 
     def emit(self, out_dir: str) -> dict[str, Any]:
         with self.lock:
-            return self.eng.emit(out_dir)
+            eng = self._require_eng()
+            return eng.emit(out_dir)
 
     def evaluate(
         self,
@@ -152,24 +163,25 @@ class AmberService:
         profile: str | None = None,
     ) -> dict[str, Any]:
         with self.lock:
+            eng = self._require_eng()
             start_ts = round(time.time(), 3)
             pk = None
             if profile:
-                pk = self.eng.w.keys()[-1] if profile == "last" else tuple(int(x) for x in profile.split("x"))
-            res = self.eng.evaluate(name, source, mode=mode, commit=commit, replaces=replaces, profile_key=pk)
+                pk = eng.w.keys()[-1] if profile == "last" else tuple(int(x) for x in profile.split("x"))
+            res = eng.evaluate(name, source, mode=mode, commit=commit, replaces=replaces, profile_key=pk)
             end_ts = round(time.time(), 3)
-            self.board["stack"] = self.eng.snapshot()
-            degraded = bool(self.eng.degraded)
+            self.board["stack"] = eng.snapshot()
+            degraded = eng.degraded
             if degraded:
                 res["worker_recycled"] = True
                 res["note"] = (
-                    "worker degraded (" + self.eng.degraded + "); it is restarting now and the committed stack is replayed "
+                    "worker degraded (" + degraded + "); it is restarting now and the committed stack is replayed "
                     "from the board on the next call (about the boot time). Re-run the eval after that."
                 )
             res["agent_id"] = agent_id
             res["hypothesis"] = hypothesis
-            res["incumbent_ms"] = self.eng.incumbent_ms
-            res["committed_patches"] = list(self.eng.committed_names)
+            res["incumbent_ms"] = eng.incumbent_ms
+            res["committed_patches"] = list(eng.committed_names)
             entries = list(self.board.get("entries", []))
             entries.append(
                 {

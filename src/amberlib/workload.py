@@ -26,7 +26,8 @@ and ctx.workload is the workload itself.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Protocol
+from collections.abc import Callable
+from typing import Any, Protocol
 
 
 class Assumptions:
@@ -37,6 +38,8 @@ class Assumptions:
     must test `ctx.assume.<name>` while the model runs and otherwise call the original code. Unknown names read False
     (conservative: no shortcut).
     """
+
+    _v: dict[str, bool]
 
     def __init__(self, **kw: bool) -> None:
         object.__setattr__(self, "_v", dict(kw))

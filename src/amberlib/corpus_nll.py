@@ -18,9 +18,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +51,9 @@ class CorpusSplit:
     documents: tuple[CorpusDoc, ...]
 
 
-def load_corpus_split(path: str | Path, *, expected_sha256: str | None = None, expected_vocab_size: int | None = None) -> CorpusSplit:
+def load_corpus_split(
+    path: str | Path, *, expected_sha256: str | None = None, expected_vocab_size: int | None = None
+) -> CorpusSplit:
     """Load and strictly validate a pinned corpus split JSON (fail-closed on any schema or hash mismatch)."""
     p = Path(path).expanduser().resolve()
     if not p.is_file():
@@ -137,7 +138,7 @@ def exact_full_vocab_nll(
     else:
         raise ValueError(f"expected 2D or 3D logits, got shape {tuple(logits.shape)}")
 
-    if vocab_size is not None and V != vocab_size:
+    if vocab_size is not None and vocab_size != V:
         raise ValueError(f"logits vocab dim {V} != expected vocab_size {vocab_size}")
     if flat_logits.shape[0] != flat_targets.shape[0]:
         raise ValueError(f"logits rows {flat_logits.shape[0]} != targets {flat_targets.shape[0]}")
@@ -163,7 +164,7 @@ def exact_full_vocab_nll(
             cols = flat_targets[in_chunk] - v0
             target_vals[rows] = chunk[rows, cols]
 
-    if non_finite > 0:
+    if non_finite > 0 or running_lse is None:
         return [float("nan")] * N, non_finite
 
     nll = running_lse - target_vals
@@ -213,7 +214,9 @@ def _forward_logits(runner: Any, ids, state: Any, *, logits_for: str):
     return out.clone()
 
 
-def _aggregate_doc_losses(doc_losses: dict[str, tuple[str, list[float]]]) -> tuple[float, int, dict[str, Any], dict[str, Any]]:
+def _aggregate_doc_losses(
+    doc_losses: dict[str, tuple[str, list[float]]],
+) -> tuple[float, int, dict[str, Any], dict[str, Any]]:
     total_loss = 0.0
     total_tok = 0
     dom_acc: dict[str, list[float | int]] = {}
@@ -266,7 +269,7 @@ def score_runner_on_split(
         for doc in corpus.documents:
             tids = doc.token_ids
             inp = tids[:-1]  # length L - 1
-            tgt = tids[1:]   # length L - 1
+            tgt = tids[1:]  # length L - 1
 
             # --- 1) Prefill pass (sequence-chunked, fresh state, never crosses document boundaries) ---
             st_pre = _acquire_state(runner, 1)
@@ -301,7 +304,9 @@ def score_runner_on_split(
                 step_in = torch.tensor([[tids[pos]]], dtype=torch.long, device=dev)
                 step_tgt = torch.tensor([tids[pos + 1]], dtype=torch.long, device=dev)
                 step_logits = _forward_logits(runner, step_in, st_dec, logits_for="last")
-                step_nll, bad = exact_full_vocab_nll(step_logits, step_tgt, vocab_size=V, vocab_chunk_size=vocab_chunk_size)
+                step_nll, bad = exact_full_vocab_nll(
+                    step_logits, step_tgt, vocab_size=V, vocab_chunk_size=vocab_chunk_size
+                )
                 non_finite_total += bad
                 doc_dec.extend(step_nll)
                 seen_step_nlls.append(step_nll[0])
@@ -310,7 +315,7 @@ def score_runner_on_split(
             # --- 3) Prefill vs cached S=1 decode parity on IDENTICAL suffix positions [P .. P+D-1] ---
             pre_suffix = doc_pre[P : P + D]
             if len(pre_suffix) == len(doc_dec) and non_finite_total == 0:
-                diffs = [abs(a - b) for a, b in zip(pre_suffix, doc_dec)]
+                diffs = [abs(a - b) for a, b in zip(pre_suffix, doc_dec, strict=False)]
                 parity_token_diffs.extend(diffs)
                 parity_doc_diffs[doc.doc_id] = abs((sum(pre_suffix) - sum(doc_dec)) / max(1, len(doc_dec)))
 
@@ -329,12 +334,27 @@ def score_runner_on_split(
             st_swap = _acquire_state(runner, 1)
             for s0 in range(0, P, prefill_chunk_size):
                 s1 = min(P, s0 + prefill_chunk_size)
-                _forward_logits(runner, torch.tensor([doc_b.token_ids[s0:s1]], dtype=torch.long, device=dev), st_swap, logits_for="last")
+                _forward_logits(
+                    runner,
+                    torch.tensor([doc_b.token_ids[s0:s1]], dtype=torch.long, device=dev),
+                    st_swap,
+                    logits_for="last",
+                )
             swap_nlls: list[float] = []
             for step_i in range(D):
                 pos = P + step_i
-                lg = _forward_logits(runner, torch.tensor([[doc_a.token_ids[pos]]], dtype=torch.long, device=dev), st_swap, logits_for="last")
-                nl, bad = exact_full_vocab_nll(lg, torch.tensor([doc_a.token_ids[pos + 1]], dtype=torch.long, device=dev), vocab_size=V, vocab_chunk_size=vocab_chunk_size)
+                lg = _forward_logits(
+                    runner,
+                    torch.tensor([[doc_a.token_ids[pos]]], dtype=torch.long, device=dev),
+                    st_swap,
+                    logits_for="last",
+                )
+                nl, bad = exact_full_vocab_nll(
+                    lg,
+                    torch.tensor([doc_a.token_ids[pos + 1]], dtype=torch.long, device=dev),
+                    vocab_size=V,
+                    vocab_chunk_size=vocab_chunk_size,
+                )
                 non_finite_total += bad
                 swap_nlls.extend(nl)
             swap_mean = sum(swap_nlls) / max(1, len(swap_nlls))
@@ -343,13 +363,28 @@ def score_runner_on_split(
             st_zero = _acquire_state(runner, 1)
             for s0 in range(0, P, prefill_chunk_size):
                 s1 = min(P, s0 + prefill_chunk_size)
-                _forward_logits(runner, torch.tensor([doc_a.token_ids[s0:s1]], dtype=torch.long, device=dev), st_zero, logits_for="last")
+                _forward_logits(
+                    runner,
+                    torch.tensor([doc_a.token_ids[s0:s1]], dtype=torch.long, device=dev),
+                    st_zero,
+                    logits_for="last",
+                )
             _zero_state_inplace(st_zero)
             zero_nlls: list[float] = []
             for step_i in range(D):
                 pos = P + step_i
-                lg = _forward_logits(runner, torch.tensor([[doc_a.token_ids[pos]]], dtype=torch.long, device=dev), st_zero, logits_for="last")
-                nl, bad = exact_full_vocab_nll(lg, torch.tensor([doc_a.token_ids[pos + 1]], dtype=torch.long, device=dev), vocab_size=V, vocab_chunk_size=vocab_chunk_size)
+                lg = _forward_logits(
+                    runner,
+                    torch.tensor([[doc_a.token_ids[pos]]], dtype=torch.long, device=dev),
+                    st_zero,
+                    logits_for="last",
+                )
+                nl, bad = exact_full_vocab_nll(
+                    lg,
+                    torch.tensor([doc_a.token_ids[pos + 1]], dtype=torch.long, device=dev),
+                    vocab_size=V,
+                    vocab_chunk_size=vocab_chunk_size,
+                )
                 non_finite_total += bad
                 zero_nlls.extend(nl)
             zero_mean = sum(zero_nlls) / max(1, len(zero_nlls))
@@ -369,7 +404,10 @@ def score_runner_on_split(
     dec_agg, dec_tok, dec_dom, dec_doc = _aggregate_doc_losses(decode_losses)
 
     parity = {
-        "aggregate_abs_diff": round(abs(pre_agg - dec_agg) if not parity_doc_diffs else sum(parity_doc_diffs.values()) / len(parity_doc_diffs), 6),
+        "aggregate_abs_diff": round(
+            abs(pre_agg - dec_agg) if not parity_doc_diffs else sum(parity_doc_diffs.values()) / len(parity_doc_diffs),
+            6,
+        ),
         "max_per_doc_abs_diff": round(max(parity_doc_diffs.values(), default=0.0), 6),
         "mean_per_token_abs_diff": round(sum(parity_token_diffs) / max(1, len(parity_token_diffs)), 6),
         "max_per_token_abs_diff": round(max(parity_token_diffs, default=0.0), 6),

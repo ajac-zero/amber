@@ -6,6 +6,29 @@ on:
   pull_request:
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Ruff lint
+        run: uvx ruff check src tests examples
+      - name: Ruff format check
+        run: uvx ruff format --check src tests examples
+
+  typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+      - name: Install CPU torch & run ty
+        run: |
+          uv venv --python 3.12 .venv-ci
+          uv pip install --python .venv-ci/bin/python --index-url https://download.pytorch.org/whl/cpu torch
+          uvx ty check --python .venv-ci/bin/python src tests examples
+
   test:
     runs-on: ubuntu-latest
     steps:
@@ -13,9 +36,28 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - name: Set up Python 3.12
         run: uv python install 3.12
-      - name: Run stdlib unit tests
-        run: uv run --python 3.12 python -m unittest tests/test_amber_v2.py -v
-      - name: Run PyTorch CorpusNLL & tiny_lm tests
-        run: uv run --python 3.12 --with torch --with pytest pytest tests/test_corpus_nll_amber.py -v
+      - name: Run zero-dependency stdlib tests (no torch)
+        run: uv run --python 3.12 --no-project python -m unittest tests/test_amber_v2.py -v
+      - name: Run full pytest suite with CPU PyTorch
+        run: |
+          uv venv --python 3.12 .venv-ci
+          uv pip install --python .venv-ci/bin/python --index-url https://download.pytorch.org/whl/cpu torch
+          uv pip install --python .venv-ci/bin/python pytest -e .
+          .venv-ci/bin/pytest tests/ -v
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Set up Python 3.12
+        run: uv python install 3.12
       - name: Build sdist and wheel
         run: uv build
+      - name: Smoke-test fresh zero-dependency wheel install
+        run: |
+          uv venv --python 3.12 .venv-smoke
+          uv pip install --python .venv-smoke/bin/python dist/amberlib-*.whl
+          .venv-smoke/bin/amber --help >/dev/null
+          .venv-smoke/bin/amberd --help >/dev/null
+          .venv-smoke/bin/python -c "import amberlib; print(amberlib.__version__)"

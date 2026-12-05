@@ -20,7 +20,7 @@ from typing import Any
 
 from .cost import TrafficRegime, key_str
 from .printed import decode_bundle_patch
-from .verifiers import BitExactVerifier, ToleranceVerifier, Verdict
+from .verifiers import BitExactVerifier, CorpusNLLVerifier, ToleranceVerifier, Verdict
 from .workload import Assumptions
 
 SPLITS = ("search", "heldout")
@@ -54,13 +54,17 @@ class EvalResult:
     budget: dict[str, Any] | None = None  # tolerant-limit use: incumbent vs this candidate's stack
     profile_diff: list[dict[str, Any]] | None = None  # per-kernel before/after (eval --profile)
     incumbent_before_ms: float | None = None  # commit-time incumbent score before this eval
-    incumbent_fresh_ms: float | None = None  # the incumbent re-timed at the start of THIS eval (gain is measured against it)
+    incumbent_fresh_ms: float | None = (
+        None  # the incumbent re-timed at the start of THIS eval (gain is measured against it)
+    )
     incumbent_drift_pct: float | None = None  # fresh vs commit-time incumbent timing
     worker_degraded: str | None = None  # set when the worker must be recycled (stack is replayed from the board)
 
 
 class Engine:
-    def __init__(self, workload, *, strict=None, tolerant=None, scratch: str = "/tmp/amber_candidates", regime: str | None = None):
+    def __init__(
+        self, workload, *, strict=None, tolerant=None, scratch: str = "/tmp/amber_candidates", regime: str | None = None
+    ):
         self.w = workload
         self.strict = strict or BitExactVerifier()
         # a workload may supply its own tolerant verifier (e.g. teacher-forced logit regret for LLM decode)
@@ -112,6 +116,7 @@ class Engine:
         ext_fn = getattr(w, "external_reference", None)
         uses_corpus = bool(getattr(w, "uses_corpus_nll", False))
         if uses_corpus:
+            assert isinstance(self.tolerant, CorpusNLLVerifier)
             for split in self.splits():
                 if split in getattr(w, "_corpus_splits", {}):
                     rep = w.corpus_score(split)
@@ -124,13 +129,11 @@ class Engine:
             for split in self.splits():
                 a = w.forward(key, split)
                 b = w.forward(key, split)
-                exact_rep = all(torch.equal(x, y) for x, y in zip(a, b))
+                exact_rep = all(torch.equal(x, y) for x, y in zip(a, b, strict=False))
                 if not exact_rep and not uses_corpus:
                     rep_v = self.tolerant.check(a, b)
                     if not rep_v.passed:
-                        raise RuntimeError(
-                            f"Baseline is not repeat-stable on {key_str(key)}/{split}: {rep_v.metrics}"
-                        )
+                        raise RuntimeError(f"Baseline is not repeat-stable on {key_str(key)}/{split}: {rep_v.metrics}")
                 ext = ext_fn(key, split) if callable(ext_fn) else None
                 ref = ext if ext is not None else a
                 self.ref[(key, split)] = ref
@@ -153,7 +156,9 @@ class Engine:
                     "parity_agg": r["prefill_decode_parity"]["aggregate_abs_diff"],
                 }
                 for sp, r in self.corpus_ref.items()
-            } if uses_corpus else None,
+            }
+            if uses_corpus
+            else None,
         }
 
     def close(self) -> None:
@@ -215,7 +220,11 @@ class Engine:
 
     def set_target(self, weights: dict[str, float], *, name: str = "active_target") -> dict[str, Any]:
         """Dynamically switch the active optimization target distribution (from live telemetry or explicit batch job)."""
-        parsed = {tuple(int(x) for x in k.split("x")) if isinstance(k, str) else tuple(k): float(v) for k, v in weights.items() if float(v) > 0.0}
+        parsed = {
+            tuple(int(x) for x in k.split("x")) if isinstance(k, str) else tuple(k): float(v)
+            for k, v in weights.items()
+            if float(v) > 0.0
+        }
         if not parsed:
             raise ValueError("target weights must contain at least one positive weight")
         valid_keys = set(self.w.keys())
@@ -287,14 +296,14 @@ class Engine:
         for key, split in [(k, sp) for k in self.w.keys() for sp in splits]:
             a = self.w.forward(key, split)
             b = self.w.forward(key, split)
-            key_rep_ok = all(torch.equal(x, y) for x, y in zip(a, b))
+            key_rep_ok = all(torch.equal(x, y) for x, y in zip(a, b, strict=False))
             key_tol_rep_ok = True
             if not key_rep_ok:
                 repeat_ok = False
                 if not uses_corpus and not self.tolerant.check(a, b).passed:
                     tol_repeat_ok = False
                     key_tol_rep_ok = False
-            if any(x.numel() > 0 and x.data_ptr() == y.data_ptr() for x, y in zip(a, b)):
+            if any(x.numel() > 0 and x.data_ptr() == y.data_ptr() for x, y in zip(a, b, strict=False)):
                 alias_ok = False
             ref = self.ref[(key, split)]
             vs = self.strict.check(ref, a)
@@ -303,7 +312,9 @@ class Engine:
             if not uses_corpus:
                 cq = self.w.quality(key, split, a)
                 scale = self.w.error_scale(key, split)
-                vt = self.tolerant.check(ref, a, scale=scale, ref_quality=self.ref_quality[(key, split)], cand_quality=cq)
+                vt = self.tolerant.check(
+                    ref, a, scale=scale, ref_quality=self.ref_quality[(key, split)], cand_quality=cq
+                )
                 tol_ok &= vt.passed
                 self._agg(tm, vt.metrics)
                 tm["limits"] = vt.metrics.get("limits")
@@ -316,6 +327,7 @@ class Engine:
             inc_ok &= vi.passed
             self._agg(im, vi.metrics)
         if uses_corpus:
+            assert isinstance(self.tolerant, CorpusNLLVerifier)
             per_split_corpus: dict[str, Any] = {}
             all_failures: list[str] = []
             for split in splits:
@@ -330,7 +342,10 @@ class Engine:
                 tol_ok &= vt.passed
                 self._agg(tm, vt.metrics)
                 tm["limits"] = vt.metrics.get("limits")
-                per_split_corpus[split] = {"passed": vt.passed, **{mk: mv for mk, mv in vt.metrics.items() if mk != "limits"}}
+                per_split_corpus[split] = {
+                    "passed": vt.passed,
+                    **{mk: mv for mk, mv in vt.metrics.items() if mk != "limits"},
+                }
                 sp_reasons = list(vt.metrics.get("failure_reasons") or [])
                 if not sp_reasons and vt.metrics.get("reason"):
                     sp_reasons = [str(vt.metrics["reason"])]
@@ -385,6 +400,8 @@ class Engine:
         path = self.scratch / f"cand_{name}_{h}_{int(time.time() * 1000)}.py"
         path.write_text(source)  # file-backed so @triton.jit can read its own source
         spec = importlib.util.spec_from_file_location(path.stem, str(path))
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"Could not load candidate module spec from {path}")
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         if not hasattr(mod, "apply"):
@@ -418,7 +435,7 @@ class Engine:
         for e in reversed(self.stack):
             try:
                 e["restore"]()
-            except Exception:  # noqa: BLE001
+            except Exception:
                 traceback.print_exc()
         self.stack.clear()
         gc.collect()
@@ -453,7 +470,11 @@ class Engine:
         self._set_incumbent(vt)
         if retime:
             self.incumbent_ms = self._score(self.measure()) if entries else self.baseline_ms
-        return {"committed": self.committed_names, "incumbent_ms": self.incumbent_ms, "tolerance_budget": self.inc_budget}
+        return {
+            "committed": self.committed_names,
+            "incumbent_ms": self.incumbent_ms,
+            "tolerance_budget": self.inc_budget,
+        }
 
     def revert(self, name: str) -> dict[str, Any]:
         """Remove one committed patch; the rest are re-applied in order and re-verified."""
@@ -493,10 +514,13 @@ class Engine:
         prior = self.snapshot()
         # Re-time the incumbent now: warm-state drift (a fraction of a percent) is absorbed, and a degraded worker
         # (e.g. after a failed graph capture) is detected instead of silently benchmarking on it.
+        if self.incumbent_ms is None:
+            raise RuntimeError("Engine.prepare() must be called before evaluate()")
         fresh = self._score(self.measure())
         res.incumbent_fresh_ms = fresh
-        res.incumbent_drift_pct = round((fresh - self.incumbent_ms) / self.incumbent_ms * 100.0, 2)
-        if res.incumbent_drift_pct > self._drift_limit_pct():
+        drift_pct = round((fresh - self.incumbent_ms) / self.incumbent_ms * 100.0, 2)
+        res.incumbent_drift_pct = drift_pct
+        if drift_pct > self._drift_limit_pct():
             self.degraded = f"incumbent re-timed {res.incumbent_drift_pct:+.1f}% slower vs its commit-time score"
             res.status = "worker_degraded"
             res.worker_degraded = self.degraded
@@ -543,7 +567,7 @@ class Engine:
                 if self.baseline_ms:
                     res.gain_vs_baseline_pct = round((self.baseline_ms - res.score_ms) / self.baseline_ms * 100.0, 3)
                 res.measure_seconds = round(time.monotonic() - t2, 3)
-                if prof_before is not None:
+                if prof_before is not None and profile_key is not None:
                     res.profile_diff = self._profile_diff(prof_before, self._profile_map(profile_key))
                 if restore is None or res.gain_vs_incumbent_pct <= min_gain_pct:
                     res.status = "rejected_no_gain"
@@ -556,13 +580,19 @@ class Engine:
                         res.status = "verified_not_committed"
                     else:
                         self.stack.append(
-                            {"name": name, "source": source, "mode": mode, "reload_tier": reload_tier, "restore": restore}
+                            {
+                                "name": name,
+                                "source": source,
+                                "mode": mode,
+                                "reload_tier": reload_tier,
+                                "restore": restore,
+                            }
                         )
                         self.incumbent_ms = res.score_ms
                         committed = True
                         res.status = "accepted"
                         self._set_incumbent(vt)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             res.status = "rejected_error"
             res.error = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()[-900:]}"
         finally:
@@ -575,7 +605,7 @@ class Engine:
             if replaces and not committed:
                 try:
                     self.rebuild(prior, retime=False)  # put the superseded stack back; its score is already known
-                except Exception as exc:  # noqa: BLE001
+                except Exception as exc:
                     res.error = (res.error or "") + f"\nrestore of previous stack failed: {exc}"
             if replaces and committed:
                 self._set_incumbent(vt)
@@ -594,18 +624,22 @@ class Engine:
 
             if not torch.cuda.is_available():
                 return CPU_DRIFT_LIMIT_PCT
-        except Exception:  # noqa: BLE001
+        except Exception:
             return CPU_DRIFT_LIMIT_PCT
         return DRIFT_LIMIT_PCT
 
     def _health_after_error(self, res: EvalResult) -> None:
         """A failed candidate (e.g. a graph-capture error) can leave the runtime degraded; check right away."""
         try:
+            if self.incumbent_ms is None:
+                return
             fresh = self._score(self.measure())
             drift = (fresh - self.incumbent_ms) / self.incumbent_ms * 100.0
             if drift > self._drift_limit_pct():
-                self.degraded = f"after a failed candidate the incumbent re-timed {drift:+.1f}% slower vs its commit-time score"
-        except Exception as exc:  # noqa: BLE001
+                self.degraded = (
+                    f"after a failed candidate the incumbent re-timed {drift:+.1f}% slower vs its commit-time score"
+                )
+        except Exception as exc:
             self.degraded = f"health check failed after a candidate error: {type(exc).__name__}: {exc}"
         res.worker_degraded = self.degraded
 
@@ -637,8 +671,14 @@ class Engine:
         for name in set(before) | set(after):
             b, a = before.get(name, [0.0, 0]), after.get(name, [0.0, 0])
             rows.append(
-                {"name": name, "before_us": round(b[0], 1), "after_us": round(a[0], 1), "delta_us": round(a[0] - b[0], 1),
-                 "calls_before": int(b[1]), "calls_after": int(a[1])}
+                {
+                    "name": name,
+                    "before_us": round(b[0], 1),
+                    "after_us": round(a[0], 1),
+                    "delta_us": round(a[0] - b[0], 1),
+                    "calls_before": int(b[1]),
+                    "calls_after": int(a[1]),
+                }
             )
         rows.sort(key=lambda r: abs(r["delta_us"]), reverse=True)
         return rows[:top]
@@ -651,6 +691,6 @@ class Engine:
 
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
-        except Exception:  # noqa: BLE001
+        except Exception:
             pass
         return [{"name": k, "us": round(v[0], 1), "calls": int(v[1])} for k, v in rows]

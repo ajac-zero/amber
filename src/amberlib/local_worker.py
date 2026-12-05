@@ -59,10 +59,10 @@ class _AmberHTTPServer(ThreadingHTTPServer):
 
 
 class _Handler(BaseHTTPRequestHandler):
-    server: _AmberHTTPServer
+    server: _AmberHTTPServer  # ty: ignore[incompatible-mutable-override]
 
-    def log_message(self, fmt: str, *args: Any) -> None:
-        sys.stderr.write(f"[amber] {self.address_string()} - {fmt % args}\n")
+    def log_message(self, format: str, *args: Any) -> None:
+        sys.stderr.write(f"[amber] {self.address_string()} - {format % args}\n")
         sys.stderr.flush()
 
     def _send(self, code: int, payload: Any) -> None:
@@ -95,7 +95,7 @@ class _Handler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def do_GET(self) -> None:  # noqa: N802
+    def do_GET(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         if parsed.path == "/health":
             if self.server.boot_error:
@@ -125,10 +125,10 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(200, self.server.service.board_entries(limit=limit))
             else:
                 self._send(404, {"error": f"unknown route {parsed.path}"})
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self._send(500, {"error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()})
 
-    def do_POST(self) -> None:  # noqa: N802
+    def do_POST(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         if not self._check_auth():
             return
@@ -164,7 +164,7 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send(404, {"error": f"unknown route {parsed.path}"})
                 return
             self._send(200, out)
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:
             self._send(500, {"error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()})
 
 
@@ -207,12 +207,15 @@ def _run_child(
                 sys.stderr.flush()
                 service.boot()
                 httpd.ready.set()
+                eng = service.eng
+                inc_ms = eng.incumbent_ms if eng is not None else None
+                committed = eng.committed_names if eng is not None else []
                 sys.stderr.write(
                     f"[amber] ready in {service.boot_seconds}s | gpu={service.gpu} | "
-                    f"incumbent={service.eng.incumbent_ms} ms | committed={service.eng.committed_names}\n"
+                    f"incumbent={inc_ms} ms | committed={committed}\n"
                 )
                 sys.stderr.flush()
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
                 httpd.boot_error = f"{type(exc).__name__}: {exc}"
                 traceback.print_exc(file=sys.stderr)
                 sys.stderr.flush()
@@ -306,7 +309,7 @@ class HttpWorkerClient:
                 raw = exc.read().decode("utf-8", errors="replace")
                 try:
                     detail = json.loads(raw)
-                except Exception:  # noqa: BLE001
+                except Exception:
                     detail = raw
                 raise RuntimeError(f"HTTP {exc.code} from {self.url}{path}: {detail}") from None
             except urllib.error.URLError as exc:
@@ -371,7 +374,9 @@ class HttpWorkerClient:
 def _main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="python -m amberlib.local_worker")
     p.add_argument("--plugin", default=os.environ.get("AMBER_PLUGIN", "printed_llm"))
-    p.add_argument("--package", type=Path, default=Path(os.environ["AMBER_PACKAGE"]) if os.environ.get("AMBER_PACKAGE") else None)
+    p.add_argument(
+        "--package", type=Path, default=Path(os.environ["AMBER_PACKAGE"]) if os.environ.get("AMBER_PACKAGE") else None
+    )
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--board", type=Path, default=None)

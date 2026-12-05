@@ -22,8 +22,9 @@ dependencies = []
 
 [project.optional-dependencies]
 torch = ["torch"]
-dev = ["torch", "pytest"]
-resin = ["resin", "resin-models-cuda", "torch"]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.11", "ty>=0.0.1a1"]
 
 [project.scripts]
 amber = "amberlib.cli:main"
@@ -40,3 +41,22 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = [
+    "E501",    # long lines in docstrings, CLI help, and test fixtures
+    "SIM105",  # explicit try/except/pass for optional CUDA cleanup
+    "SIM118",  # Workload.keys() is a custom method, not a dict
+]
+
+[tool.ty.environment]
+python-version = "3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

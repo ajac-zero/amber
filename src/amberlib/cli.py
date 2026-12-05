@@ -59,7 +59,9 @@ def _load_eval_source(patch: Path | None, files: list[Path] | None) -> str:
             bundle[fp.name] = fp.read_text()
         return encode_bundle_patch(bundle)
     if patch is None:
-        raise SystemExit("eval requires either a patch.py positional argument or --files <loader.py|model.py|kernels.py>")
+        raise SystemExit(
+            "eval requires either a patch.py positional argument or --files <loader.py|model.py|kernels.py>"
+        )
     return patch.read_text()
 
 
@@ -117,7 +119,11 @@ def format_eval_summary(out: dict[str, Any]) -> str:
         inc_b = float(out["incumbent_before_ms"])
         inc_f = out.get("incumbent_fresh_ms")
         drift = out.get("incumbent_drift_pct")
-        extra = f" (fresh={float(inc_f):.3f}ms, drift={float(drift):+.2f}%)" if inc_f is not None and drift is not None else ""
+        extra = (
+            f" (fresh={float(inc_f):.3f}ms, drift={float(drift):+.2f}%)"
+            if inc_f is not None and drift is not None
+            else ""
+        )
         lines.append(f"  incumbent: {inc_b:.3f}ms{extra}")
 
     verdicts = out.get("verdicts") or {}
@@ -251,13 +257,27 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765, help="Agent control-plane HTTP port (default: 8765)")
     p.add_argument("--serve-port", type=int, default=8000, help="OpenAI serving-plane HTTP port (default: 8000)")
-    p.add_argument("--state-dir", type=Path, default=None, help="State/deployments/board directory (default: ~/.amber/state)")
-    p.add_argument("--package", type=Path, default=None, help="Optional initial printed package directory to deploy on boot")
+    p.add_argument(
+        "--state-dir", type=Path, default=None, help="State/deployments/board directory (default: ~/.amber/state)"
+    )
+    p.add_argument(
+        "--package", type=Path, default=None, help="Optional initial printed package directory to deploy on boot"
+    )
     p.add_argument("--token", default=os.environ.get("AMBER_TOKEN"), help="Optional bearer token for control plane")
-    p.add_argument("--drift-threshold", type=float, default=0.20, help="L1/TV drift score threshold for needs_optimization")
+    p.add_argument(
+        "--drift-threshold", type=float, default=0.20, help="L1/TV drift score threshold for needs_optimization"
+    )
     p.add_argument("--min-drift-samples", type=int, default=5, help="Minimum requests before drift triggers")
-    p.add_argument("--require-base", action="store_true", help="require matching --base source_hash on every eval (strict multi-agent safety)")
-    p.add_argument("--redact-heldout", action="store_true", help="redact per-doc heldout metrics in eval responses (full metrics stay in server audit log)")
+    p.add_argument(
+        "--require-base",
+        action="store_true",
+        help="require matching --base source_hash on every eval (strict multi-agent safety)",
+    )
+    p.add_argument(
+        "--redact-heldout",
+        action="store_true",
+        help="redact per-doc heldout metrics in eval responses (full metrics stay in server audit log)",
+    )
     return p
 
 
@@ -280,8 +300,14 @@ def main_daemon(argv=None) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="amber", description="Amber model-agnostic agent CLI")
-    p.add_argument("--url", default=os.environ.get("AMBER_URL", "http://127.0.0.1:8765"), help="amberd control URL (default: $AMBER_URL or http://127.0.0.1:8765)")
-    p.add_argument("--token", default=os.environ.get("AMBER_TOKEN"), help="optional bearer token (default: $AMBER_TOKEN)")
+    p.add_argument(
+        "--url",
+        default=os.environ.get("AMBER_URL", "http://127.0.0.1:8765"),
+        help="amberd control URL (default: $AMBER_URL or http://127.0.0.1:8765)",
+    )
+    p.add_argument(
+        "--token", default=os.environ.get("AMBER_TOKEN"), help="optional bearer token (default: $AMBER_TOKEN)"
+    )
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--url", default=argparse.SUPPRESS)
     common.add_argument("--token", default=argparse.SUPPRESS)
@@ -303,19 +329,38 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("info", parents=[common], help="inspect GPU, environment, active deployment, and drift summary")
     sub.add_parser("status", parents=[common], help="detailed engine, baseline, incumbent, and stack status")
 
-    st = sub.add_parser("telemetry", parents=[common], help="inspect live serving traffic histogram, latency, and drift")
+    st = sub.add_parser(
+        "telemetry", parents=[common], help="inspect live serving traffic histogram, latency, and drift"
+    )
     st.add_argument("--window", type=float, default=None, help="lookback window in seconds (default: 3600)")
 
     sd = sub.add_parser("deploy", parents=[common], help="deploy an agent-printed model package onto amberd")
-    sd.add_argument("package_dir", type=Path, help="local package directory containing manifest.json, loader.py, model.py, kernels.py")
+    sd.add_argument(
+        "package_dir",
+        type=Path,
+        help="local package directory containing manifest.json, loader.py, model.py, kernels.py",
+    )
     sd.add_argument("--regime", default=None, help="optional initial regime name from manifest.json")
-    sd.add_argument("--remote-path", action="store_true", help="treat package_dir as a path already on the amberd host instead of uploading files")
+    sd.add_argument(
+        "--remote-path",
+        action="store_true",
+        help="treat package_dir as a path already on the amberd host instead of uploading files",
+    )
 
-    stg = sub.add_parser("target", parents=[common], help="set active optimization target from telemetry or explicit workload")
-    stg.add_argument("--from-telemetry", action="store_true", help="lock target weights to live serving traffic histogram")
+    stg = sub.add_parser(
+        "target", parents=[common], help="set active optimization target from telemetry or explicit workload"
+    )
+    stg.add_argument(
+        "--from-telemetry", action="store_true", help="lock target weights to live serving traffic histogram"
+    )
     stg.add_argument("--regime", default=None, help="select a named regime from manifest.json")
     stg.add_argument("--shapes", default=None, help="explicit shape weights, e.g. 4096x16:0.8,512x16:0.2")
-    stg.add_argument("--workload", type=Path, default=None, help="JSON file with {\"weights\": {\"CTXxBATCH\": weight, ...}, \"name\"?: \"...\"}")
+    stg.add_argument(
+        "--workload",
+        type=Path,
+        default=None,
+        help='JSON file with {"weights": {"CTXxBATCH": weight, ...}, "name"?: "..."}',
+    )
     stg.add_argument("--name", default=None, help="optional name for this target")
 
     sp = sub.add_parser("profile", parents=[common], help="CUDA kernel profile of active incumbent")
@@ -325,16 +370,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     sb = sub.add_parser("board", parents=[common], help="recent evaluation log")
     sb.add_argument("--limit", type=int, default=20)
-    sb.add_argument("--summary", action="store_true", help="print compact one-line-per-eval summary table instead of JSON")
+    sb.add_argument(
+        "--summary", action="store_true", help="print compact one-line-per-eval summary table instead of JSON"
+    )
 
-    spull = sub.add_parser("pull", parents=[common], help="download current winning package files & source_hash to a local directory")
+    spull = sub.add_parser(
+        "pull", parents=[common], help="download current winning package files & source_hash to a local directory"
+    )
     spull.add_argument("out_dir", type=Path)
 
     snotes = sub.add_parser("notes", parents=[common], help="read shared multi-agent collaboration board messages")
     snotes.add_argument("--limit", type=int, default=30)
     snotes.add_argument("--kind", choices=["note", "claim", "finding", "handoff"], default=None)
 
-    spost = sub.add_parser("post", parents=[common], help="post a claim, finding, handoff, or note to the shared multi-agent board")
+    spost = sub.add_parser(
+        "post", parents=[common], help="post a claim, finding, handoff, or note to the shared multi-agent board"
+    )
     spost.add_argument("message", help="message text for peer agents")
     spost.add_argument("--agent", default="byoa")
     spost.add_argument("--kind", choices=["note", "claim", "finding", "handoff"], default="note")
@@ -342,11 +393,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     se = sub.add_parser("eval", parents=[common], help="evaluate candidate package edits or patch file")
     se.add_argument("patch", nargs="?", type=Path, default=None, help="python file defining apply(ctx) -> restore_fn")
-    se.add_argument("--files", nargs="+", type=Path, default=None, help="printed-package files to update (loader.py, model.py, kernels.py)")
+    se.add_argument(
+        "--files",
+        nargs="+",
+        type=Path,
+        default=None,
+        help="printed-package files to update (loader.py, model.py, kernels.py)",
+    )
     se.add_argument("--name", required=True)
     se.add_argument("--hypothesis", default="")
     se.add_argument("--agent", default="byoa")
-    se.add_argument("--base", default=None, help="expected source_hash (auto-read from .amber_base if present; prevents clobbering peer wins)")
+    se.add_argument(
+        "--base",
+        default=None,
+        help="expected source_hash (auto-read from .amber_base if present; prevents clobbering peer wins)",
+    )
     se.add_argument(
         "--mode",
         choices=["tolerant", "incremental", "strict"],
@@ -356,7 +417,9 @@ def build_parser() -> argparse.ArgumentParser:
     se.add_argument("--no-commit", action="store_true")
     se.add_argument("--profile", nargs="?", const="last", default=None, help="include per-kernel before/after diff")
     se.add_argument("--replaces", default=None, help="name of a committed patch this candidate supersedes")
-    se.add_argument("--summary", action="store_true", help="print only the compact verdict summary to stdout (omits full JSON)")
+    se.add_argument(
+        "--summary", action="store_true", help="print only the compact verdict summary to stdout (omits full JSON)"
+    )
 
     sr = sub.add_parser("revert", parents=[common], help="remove one committed patch from staging stack")
     sr.add_argument("name")
@@ -366,8 +429,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("rollback", parents=[common], help="roll back live serving to previous promoted revision")
     sub.add_parser("restart", parents=[common], help="cleanly reset GPU runtime and replay committed stack")
 
-    sv = sub.add_parser("verify-bench", parents=[common], help="run an outer benchmark command against live serving plane")
-    sv.add_argument("--cmd", dest="bench_cmd", required=True, help="shell command run on amberd host with AMBER_SERVE_URL set")
+    sv = sub.add_parser(
+        "verify-bench", parents=[common], help="run an outer benchmark command against live serving plane"
+    )
+    sv.add_argument(
+        "--cmd", dest="bench_cmd", required=True, help="shell command run on amberd host with AMBER_SERVE_URL set"
+    )
     sv.add_argument("--timeout", type=int, default=600)
 
     sm = sub.add_parser("emit", parents=[common], help="export winning printed package to standalone directory")
@@ -487,9 +554,11 @@ def main(argv=None) -> None:
             if bf.is_file():
                 bf.write_text(str(out["source_hash"]) + "\n")
     if a.cmd == "board" and a.summary:
+        assert isinstance(out, list)
         print(format_board_summary(out))
         return
     if a.cmd == "eval":
+        assert isinstance(out, dict)
         summary_txt = format_eval_summary(out)
         if a.summary:
             print(summary_txt)

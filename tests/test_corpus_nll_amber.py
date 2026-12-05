@@ -132,7 +132,7 @@ class _StatefulToyRunner:
         if state.pos == 0 and s >= 2:
             stride = (seq[1] - seq[0]) % (self.vocab_size - 8)
             state.k[0, 0] = float(stride)
-        step_stride = 0 if self.stateless_bug else int(round(float(state.k[0, 0].item())))
+        step_stride = 0 if self.stateless_bug else round(float(state.k[0, 0].item()))
         outs = []
         for i, tok in enumerate(seq):
             eff_pos = state.pos + i
@@ -151,7 +151,11 @@ class CorpusNLLRealTorchTests(unittest.TestCase):
     def test_legacy_distribution_verifier_defaults_restored_and_honest_labels(self):
         dv = DistributionVerifier()
         self.assertEqual((dv.max_kl_nats, dv.max_delta_nll, dv.max_mean_regret), (0.05, 0.05, 0.05))
-        ref = [torch.zeros((4, 1), dtype=torch.long), torch.tensor([[[5.0, 2.0, 1.0, 0.0, -1.0]]] * 4), torch.arange(5).view(1, 1, 5).expand(4, 1, 5)]
+        ref = [
+            torch.zeros((4, 1), dtype=torch.long),
+            torch.tensor([[[5.0, 2.0, 1.0, 0.0, -1.0]]] * 4),
+            torch.arange(5).view(1, 1, 5).expand(4, 1, 5),
+        ]
         v = dv.check(ref, ref)
         self.assertTrue(v.passed)
         self.assertIn("cond_topk_kl_nats", v.metrics)
@@ -165,7 +169,7 @@ class CorpusNLLRealTorchTests(unittest.TestCase):
         nlls, bad = exact_full_vocab_nll(logits, targets, vocab_size=V, vocab_chunk_size=384)
         self.assertEqual(bad, 0)
         ref = F.cross_entropy(logits.float().reshape(-1, V), targets.reshape(-1), reduction="none").tolist()
-        for a, b in zip(nlls, ref):
+        for a, b in zip(nlls, ref, strict=False):
             self.assertAlmostEqual(a, b, places=4)
 
     def test_tail_corruption_fools_top5_but_caught_by_corpus_nll(self):
@@ -180,7 +184,9 @@ class CorpusNLLRealTorchTests(unittest.TestCase):
             ref_rep = score_runner_on_split(base_runner, corpus, vocab_chunk_size=64)
             cand_rep = score_runner_on_split(tail_runner, corpus, vocab_chunk_size=64)
 
-            ver = CorpusNLLVerifier(max_delta_nll_aggregate=0.02, max_delta_nll_per_domain=0.02, max_delta_nll_per_doc=0.05)
+            ver = CorpusNLLVerifier(
+                max_delta_nll_aggregate=0.02, max_delta_nll_per_domain=0.02, max_delta_nll_per_doc=0.05
+            )
             # Baseline vs itself passes cleanly (parity=0, state sensitivity strong)
             v_self = ver.check_report(ref_rep, ref_rep)
             self.assertTrue(v_self.passed, v_self.metrics)
@@ -206,13 +212,17 @@ class CorpusNLLRealTorchTests(unittest.TestCase):
 
             base_rep = score_runner_on_split(_StatefulToyRunner(256), corpus, vocab_chunk_size=64)
             # 1) Decode-only bug (prefill clean, S=1 decode broken) caught by BOTH decode_delta_nll & parity!
-            dec_bug_rep = score_runner_on_split(_StatefulToyRunner(256, decode_pos_bug=True), corpus, vocab_chunk_size=64)
+            dec_bug_rep = score_runner_on_split(
+                _StatefulToyRunner(256, decode_pos_bug=True), corpus, vocab_chunk_size=64
+            )
             v_dec = ver.check_report(base_rep, dec_bug_rep)
             self.assertFalse(v_dec.passed)
             self.assertGreater(v_dec.metrics["parity_agg_abs_diff"], 1.0)
 
             # 2) Stateless runner caught by state_sensitivity!
-            stateless_rep = score_runner_on_split(_StatefulToyRunner(256, stateless_bug=True), corpus, vocab_chunk_size=64)
+            stateless_rep = score_runner_on_split(
+                _StatefulToyRunner(256, stateless_bug=True), corpus, vocab_chunk_size=64
+            )
             v_st = ver.check_report(stateless_rep, stateless_rep)
             self.assertFalse(v_st.passed)
             self.assertTrue(any("wrong_prefix_delta" in r for r in v_st.metrics["failure_reasons"]))
@@ -301,7 +311,9 @@ class CorpusNLLRealTorchTests(unittest.TestCase):
                 s0_nll = dep["baseline"]["baseline_corpus_nll"]["search"]["decode_nll"]
 
                 # Patch 1: faster + slight NLL degradation (+0.012 nats, within 0.02 limit) -> ACCEPTED
-                r1 = c.evaluate("p1_slight_drift", encode_bundle_patch({"kernels.py": "NLL_BIAS = 0.014\nSLEEP_S = 0.002\n"}))
+                r1 = c.evaluate(
+                    "p1_slight_drift", encode_bundle_patch({"kernels.py": "NLL_BIAS = 0.014\nSLEEP_S = 0.002\n"})
+                )
                 self.assertEqual(r1["status"], "accepted", r1)
 
                 # Promote Patch 1, then Restart daemon!
@@ -310,11 +322,16 @@ class CorpusNLLRealTorchTests(unittest.TestCase):
                 # MUST boot baseline from immutable original S0, NOT promoted rev!
                 self.assertEqual(rst["baseline_revision"], s0_rev)
                 self.assertEqual(rst["committed"], ["p1_slight_drift"])
-                self.assertAlmostEqual(daemon.state.eng.corpus_ref["search"]["cached_decode"]["aggregate_nll"], s0_nll, places=5)
+                assert daemon.state.eng is not None
+                self.assertAlmostEqual(
+                    daemon.state.eng.corpus_ref["search"]["cached_decode"]["aggregate_nll"], s0_nll, places=5
+                )
 
                 # Patch 2: NLL_BIAS=0.055 -> +0.0256 vs frozen S0 (>0.02 -> REJECTED), whereas vs Patch 1 it would only
                 # be +0.0191 (<0.02 -> would have cheated past if promote+restart had silently reset baseline!).
-                r2 = c.evaluate("p2_chained_drift", encode_bundle_patch({"kernels.py": "NLL_BIAS = 0.055\nSLEEP_S = 0.001\n"}))
+                r2 = c.evaluate(
+                    "p2_chained_drift", encode_bundle_patch({"kernels.py": "NLL_BIAS = 0.055\nSLEEP_S = 0.001\n"})
+                )
                 self.assertEqual(r2["status"], "rejected_numerics", r2)
                 self.assertGreater(r2["verdicts"]["tolerant"]["decode_delta_nll"], 0.02)
 

@@ -15,7 +15,9 @@ from typing import Any
 import torch
 
 
-def load_weights(*, checkpoint: str, cache_dir: Path | None = None, device: str | None = None, manifest: dict[str, Any] | None = None) -> dict[str, Any]:
+def load_weights(
+    *, checkpoint: str, cache_dir: Path | None = None, device: str | None = None, manifest: dict[str, Any] | None = None
+) -> dict[str, Any]:
     dev = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     arch = (manifest or {}).get("architecture") or {}
     V = int(arch.get("vocab_size", 256))
