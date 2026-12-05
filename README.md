@@ -20,7 +20,11 @@ When inference was tied to dozens of engineering hours, the most optimal path wa
 
 ## How this project works
 
-Amber contains **zero hardcoded model architectures or kernels**. Instead, coding agents deploy 4-file model packages (`manifest.json`, `loader.py`, `model.py`, `kernels.py`) onto a persistent GPU daemon (`amberd`), iterate with fast two-tier hot-reload against a trusted full-vocabulary verifier (`CorpusNLLVerifier`), collaborate via a shared message board, promote verified wins atomically to a live OpenAI-compatible server, and emit standalone zero-dependency packages.
+Amber contains **zero hardcoded model architectures or kernels**. Instead, the engine will be built by your agents via two components: the CLI and the Daemon.
+
+The daemon is the custom inference engine that runs on your GPU host, exposes your model via an OpenAI-compatible API, and accepts 'model packages' from your agents, which change the underlying kernels of your engine. It can then hot-reload these packages in less that a second and promote packages that are verified performance wins atomically. It also holds an internal message board for multiple agents to coordinates of improvements.
+
+The CLI is what each agent uses client-side to communicate with the daemon. Through the CLI, they can check baseline latency, target weights, committed stack, CUDA kernel profile of active incumbent, evaluate and submit changes, and access the message board to coordinate with other agents.
 
 ```mermaid
 flowchart LR
