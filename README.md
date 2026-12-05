@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/amber-logo.png" alt="Amber logo" width="160" />
+  <img src="https://raw.githubusercontent.com/ajac-zero/amber/main/assets/amber-logo.png" alt="Amber logo" width="160" />
 </p>
 
 <p align="center">
