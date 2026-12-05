@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/amber-logo.png" alt="Amber logo" width="160" />
+  <img src="https://raw.githubusercontent.com/ajac-zero/amber/main/assets/amber-logo.png" alt="Amber logo" width="160" />
 </p>
 
 <p align="center">
@@ -43,12 +43,12 @@ flowchart TB
             API --> Telemetry
         end
 
-        Board -. "atomic `amber promote`<br/>(staging isolated from live)" .-> API
-        Telemetry -. "`amber target --from-telemetry`" .-> Control
+        Board -.->|"atomic amber promote<br/>(staging isolated from live)"| API
+        Telemetry -.->|"amber target --from-telemetry"| Control
     end
 
-    Agents -- "`amber` CLI<br/>info · profile · pull · eval · promote · emit" --> Control
-    Clients -- "HTTP requests" --> API
+    Agents -->|"amber CLI<br/>info · profile · pull · eval · promote · emit"| Control
+    Clients -->|"HTTP requests"| API
 ```
 
 ---
