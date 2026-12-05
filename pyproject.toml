@@ -1,9 +1,22 @@
 [project]
 name = "amberlib"
 version = "0.2.0"
-description = "Amber v2: model-agnostic GPU daemon and continual compiler for agent-printed LLM inference engines"
+description = "Model-agnostic GPU daemon (amberd) and continual compiler CLI (amber) for coding agents optimizing custom LLM inference engines"
 readme = "README.md"
-license = { file = "LICENSE" }
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Anibal Angulo" }]
+keywords = ["llm", "inference", "gpu", "triton", "cuda", "compiler", "coding-agents"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 requires-python = ">=3.11"
 dependencies = []
 
@@ -22,7 +35,7 @@ Repository = "https://github.com/ajac-zero/amber"
 Issues = "https://github.com/ajac-zero/amber/issues"
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
