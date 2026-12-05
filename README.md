@@ -59,13 +59,13 @@ pip install amberlib
 pip install "amberlib[torch]"
 ```
 
-Start the daemon (listens on `:8765` control / `:8000` serving, with multi-agent base locking and held-out redaction enabled by default):
+Start the daemon (listens on `:8765` control / `:8000` serving by default):
 
 ```bash
 amberd
 ```
 
-In a second terminal, deploy the included [`examples/tiny_lm`](examples/tiny_lm/) induction-head Transformer (runs on CPU or CUDA with zero downloads), watch `CorpusNLLVerifier` reject a vocab-tail bug and accept a clean vectorized speedup, then promote and emit:
+In a second terminal, deploy the included [`examples/tiny_lm`](examples/tiny_lm/) induction-head Transformer, watch `CorpusNLLVerifier` reject a vocab-tail bug and accept a clean vectorized speedup, then promote and emit:
 
 ```bash
 amber deploy examples/tiny_lm
@@ -158,7 +158,7 @@ pytest tests/ -v
 uv build
 ```
 
-All four checks (`lint`, `typecheck`, `test`, `build`) run automatically in [GitHub Actions CI](https://github.com/ajac-zero/amber/actions/workflows/ci.yml) and are required on pull requests to `main`.
+All four checks run automatically in [GitHub Actions CI](https://github.com/ajac-zero/amber/actions/workflows/ci.yml) and are required on pull requests.
 
 ## Credits
 
