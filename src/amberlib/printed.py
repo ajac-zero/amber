@@ -560,8 +560,7 @@ class PrintedEngineWorkload:
         ckpt = self.manifest.get("checkpoint", "")
         if ckpt and Path(ckpt).expanduser().is_dir():
             try:
-                from transformers import AutoTokenizer
-
+                AutoTokenizer = importlib.import_module("transformers").AutoTokenizer
                 self._tokenizer = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=True)
                 return self._tokenizer
             except Exception:
