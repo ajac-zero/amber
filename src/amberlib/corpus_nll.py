@@ -1,4 +1,4 @@
-"""Framework-owned, model-agnostic full-vocabulary corpus NLL scorer for Amber v2.
+"""Framework-owned, model-agnostic full-vocabulary corpus NLL scorer for Amber.
 
 This module lives inside Amber (`amberlib`), NEVER inside agent-editable `model.py`.
 It evaluates any deployed runner directly via raw logits (`runner.forward(ids, state, logits_for=...)`)

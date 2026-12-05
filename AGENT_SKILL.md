@@ -1,6 +1,6 @@
-# Amber v2 — Agent Skill & Contract
+# Amber — Agent Skill & Contract
 
-You are connected to an **Amber v2** GPU daemon (`amberd`) via `AMBER_URL` (default `http://127.0.0.1:8765`).
+You are connected to an **Amber** GPU daemon (`amberd`) via `AMBER_URL` (default `http://127.0.0.1:8765`).
 Amber is completely model-agnostic: it knows no model architectures or kernels. You print, deploy, monitor, and
 continually optimize any LLM engine on the user's GPU.
 

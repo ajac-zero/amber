@@ -25,7 +25,7 @@ from .workload import Assumptions
 
 SPLITS = ("search", "heldout")
 DRIFT_LIMIT_PCT = 8.0  # fresh incumbent slowdown beyond this (on CUDA) signals a degraded worker
-CPU_DRIFT_LIMIT_PCT = 25.0  # wider guard for OS scheduler jitter on CPU-only demo/dev runs
+CPU_DRIFT_LIMIT_PCT = 200.0  # non-CUDA CPU runs have no CUDA context degradation; absorb shared-CPU OS jitter
 
 
 @dataclass

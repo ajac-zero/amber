@@ -1,4 +1,4 @@
-"""Plugin registry for Amber v2 (model-agnostic: only printed_llm)."""
+"""Plugin registry for Amber (model-agnostic: only printed_llm)."""
 
 from __future__ import annotations
 

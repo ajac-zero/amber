@@ -1,4 +1,4 @@
-"""Real CPU-torch regression tests for Amber v2 CorpusNLLVerifier & Vesper blocking fixes.
+"""Real CPU-torch regression tests for Amber CorpusNLLVerifier & Vesper blocking fixes.
 
 Requires actual PyTorch (`torch`), e.g.:
     pytest tests/test_corpus_nll_amber.py -v

@@ -1,4 +1,4 @@
-"""CLI entrypoints for Amber v2: `amberd` (GPU daemon) and `amber` (model-agnostic agent CLI).
+"""CLI entrypoints for Amber: `amberd` (GPU daemon) and `amber` (model-agnostic agent CLI).
 
 Start the GPU daemon (zero models hardcoded):
   amberd --host 0.0.0.0 --port 8765 --serve-port 8000
@@ -247,7 +247,7 @@ def _read_deploy_bundle(pkg_dir: Path) -> dict[str, str]:
 
 
 def build_daemon_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="amberd", description="Amber v2 model-agnostic GPU serving & compiler daemon")
+    p = argparse.ArgumentParser(prog="amberd", description="Amber model-agnostic GPU serving & compiler daemon")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765, help="Agent control-plane HTTP port (default: 8765)")
     p.add_argument("--serve-port", type=int, default=8000, help="OpenAI serving-plane HTTP port (default: 8000)")
@@ -279,7 +279,7 @@ def main_daemon(argv=None) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="amber", description="Amber v2 model-agnostic agent CLI")
+    p = argparse.ArgumentParser(prog="amber", description="Amber model-agnostic agent CLI")
     p.add_argument("--url", default=os.environ.get("AMBER_URL", "http://127.0.0.1:8765"), help="amberd control URL (default: $AMBER_URL or http://127.0.0.1:8765)")
     p.add_argument("--token", default=os.environ.get("AMBER_TOKEN"), help="optional bearer token (default: $AMBER_TOKEN)")
     common = argparse.ArgumentParser(add_help=False)

@@ -1,4 +1,4 @@
-"""Model-agnostic Printed LLM Engine loader and workload for Amber v2 (Resin-backed).
+"""Model-agnostic Printed LLM Engine loader and workload for Amber (Resin-backed).
 
 A printed LLM engine is a flat, self-contained directory created by a user or coding agent:
     <package_dir>/

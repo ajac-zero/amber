@@ -1,4 +1,4 @@
-"""Live serving traffic telemetry, workload bucketing, and drift detection for Amber v2.
+"""Live serving traffic telemetry, workload bucketing, and drift detection for Amber.
 
 Records every request served on the Serving Plane into a bounded thread-safe ring buffer, buckets requests into
 shape keys `(ctx_bucket, batch_bucket)` matching the active deployment's keys (or canonical buckets), and computes

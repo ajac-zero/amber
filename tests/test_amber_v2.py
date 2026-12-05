@@ -1,4 +1,4 @@
-"""Unit & live two-plane HTTP integration tests for model-agnostic Amber v2 (`amberd` + `amber`).
+"""Unit & live two-plane HTTP integration tests for model-agnostic Amber (`amberd` + `amber`).
 
 Runs cleanly on CPU without GPU or torch by injecting a minimal tensor shim into sys.modules["torch"],
 exercising the exact production DistributionVerifier, TelemetryCollector, PrintedPackage, Engine,

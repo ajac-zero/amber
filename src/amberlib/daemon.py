@@ -1,4 +1,4 @@
-"""Amber v2 two-plane model-agnostic GPU daemon (`amberd`).
+"""Amber two-plane model-agnostic GPU daemon (`amberd`).
 
 Plane 1 — Serving Plane (default :8000, OpenAI-compatible):
     GET  /health
@@ -133,7 +133,7 @@ class AmberDaemonState:
         with self.lock:
             tel = self.telemetry.snapshot()
             return {
-                "amber_version": "0.2.0",
+                "amber_version": "0.1.0",
                 "serve_url": self.serve_url,
                 "environment": _env_info(),
                 "deployed": self.active_deployment,
