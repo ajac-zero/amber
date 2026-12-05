@@ -16,11 +16,11 @@ On-demand, continuously hardening custom LLM inference engines.
 
 Amber is a framework for agents to build custom inference engines that perfectly fit *YOUR* hardware and *YOUR* workload.
 
-When inference was tied to dozens of engineering hours, the most optimal path was for the community to all work on a shared inference engine that would serve everyone. Although this is a heroic effort, it results in an accumulation of edge cases as user environments grows. The idea behind Amber, inspired by [Resin] and [Together Compiler], is that agents can now build *AND* continuously adapt an inference engine based on your hardware and your workload charateristic, using any agent you wish.
+When inference was tied to dozens of engineering hours, the most optimal path was for the community to all work on a shared inference engine that would serve everyone. Although this is a heroic effort, it results in an accumulation of edge cases as user environments grow. The idea behind Amber, inspired by [Resin](https://github.com/ajac-zero/resin) and [Together Compiler](https://arxiv.org/abs/2611.14681), is that agents can now build *AND* continuously adapt an inference engine based on your hardware and your workload characteristics, using any agent you wish.
 
 ## How this project works
 
-Amber contains **zero hardcoded model architectures or kernels**. Instead, coding agents deploy 'model packages' onto a persistent GPU daemon, iterate with fast two-tier hot-reload against a trusted full-vocabulary verifier, collaborate via a shared message board, promote verified wins atomically to a live OpenAI-compatible server, and emit standalone zero-dependency packages.
+Amber contains **zero hardcoded model architectures or kernels**. Instead, coding agents deploy 4-file model packages (`manifest.json`, `loader.py`, `model.py`, `kernels.py`) onto a persistent GPU daemon (`amberd`), iterate with fast two-tier hot-reload against a trusted full-vocabulary verifier (`CorpusNLLVerifier`), collaborate via a shared message board, promote verified wins atomically to a live OpenAI-compatible server, and emit standalone zero-dependency packages.
 
 ```mermaid
 flowchart LR
@@ -50,7 +50,11 @@ flowchart LR
 Install Amber:
 
 ```bash
+# Client CLI only (zero dependencies, no PyTorch required)
 pip install amberlib
+
+# GPU / model host running amberd
+pip install "amberlib[torch]"
 ```
 
 Start the daemon with strict multi-agent base locking and redacted held-out verification:
@@ -59,7 +63,7 @@ Start the daemon with strict multi-agent base locking and redacted held-out veri
 amberd --host 127.0.0.1 --port 8765 --serve-port 8000 --require-base --redact-heldout
 ```
 
-In a second terminal, deploy the included [`examples/tiny_lm`](examples/tiny_lm/) induction-head Transformer, watch `CorpusNLLVerifier` reject a vocab-tail bug and accept a clean vectorized speedup, then promote and emit:
+In a second terminal, deploy the included [`examples/tiny_lm`](examples/tiny_lm/) induction-head Transformer (runs on CPU or CUDA with zero downloads), watch `CorpusNLLVerifier` reject a vocab-tail bug and accept a clean vectorized speedup, then promote and emit:
 
 ```bash
 export AMBER_URL=http://127.0.0.1:8765
@@ -80,7 +84,25 @@ amber promote
 amber emit /tmp/emitted_tiny_lm
 ```
 
-Point any coding agent at `AMBER_URL` with [`AGENT_SKILL.md`](AGENT_SKILL.md) to run autonomous optimization loops.
+---
+
+## Agent Skill
+
+Amber ships an open [Agent Skill](https://skills.sh) at [`skills/amber/SKILL.md`](skills/amber/SKILL.md) that teaches Claude Code, Codex, Amp, Cursor, OpenCode, and other coding agents how to deploy, profile, optimize, and collaborate on a live `amberd` instance.
+
+Install it into your coding agent via [`npx skills`](https://github.com/vercel-labs/skills):
+
+```bash
+npx skills add ajac-zero/amber
+```
+
+Or run it once without installing:
+
+```bash
+npx skills use ajac-zero/amber@amber --agent claude-code
+```
+
+Once installed, point your agent at `AMBER_URL=http://<gpu-host>:8765` and let it iterate through `amber profile`, `amber pull`, `amber eval`, `amber board`, and `amber promote`.
 
 ---
 
@@ -118,20 +140,37 @@ Amber is intentionally narrow and honest about what it does and does not do *tod
 
 ## Development
 
-### Running Tests
+Amber uses [`uv`](https://docs.astral.sh/uv/), [`ruff`](https://docs.astral.sh/ruff/), [`ty`](https://docs.astral.sh/ty/), and `pytest`.
 
 ```bash
-# Core stdlib tests (no PyTorch required)
+# Editable install with PyTorch + dev tools
+uv venv && uv pip install -e ".[torch]" pytest ruff ty
+
+# Lint & format check
+uvx ruff check src tests examples
+uvx ruff format --check src tests examples
+
+# Static type check
+uvx ty check --python .venv/bin/python src tests examples
+
+# Zero-dependency stdlib tests (verifies amber CLI/daemon without torch)
 python3 -m unittest tests/test_amber_v2.py -v
 
-# Real PyTorch CorpusNLLVerifier + daemon + examples/tiny_lm tests
-pytest tests/test_corpus_nll_amber.py -v
+# Full test suite (CorpusNLLVerifier + daemon + examples/tiny_lm)
+pytest tests/ -v
+
+# Build sdist and wheel
+uv build
 ```
+
+All four checks (`lint`, `typecheck`, `test`, `build`) run automatically in [GitHub Actions CI](https://github.com/ajac-zero/amber/actions/workflows/ci.yml) and are required on pull requests to `main`.
+
+---
 
 ## Credits
 
-- Resin
-- TKCC
+* **[Resin](https://github.com/ajac-zero/resin)** — open-source LLM inference runtime that inspired Amber's printed-engine architecture.
+* **[Together Compiler (TKCC)](https://arxiv.org/abs/2611.14681)** — Abhyankar et al. (2026), *Together Compiler: Continual Compilation for AI Inference*, which inspired the tiered persistent engine and continual agent-compilation loop.
 
 ## License
 
