@@ -42,6 +42,87 @@ BUNDLE_MARKER = "__amber_bundle__"
 VERIFY_STEPS = 12
 TIMED_TOKENS = 128
 
+EMITTED_RUN_PY = '''"""Standalone entrypoint emitted by Amber (zero amberlib dependency).
+
+Run directly on any machine with the model's runtime dependencies (e.g. PyTorch/Triton):
+    python run.py --prompt "Hello world" --max-tokens 64
+    python run.py --prompt-ids 5,7,9,11 --max-tokens 16
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import kernels  # noqa: E402
+import loader  # noqa: E402
+import model  # noqa: E402
+
+
+def _default_device() -> str:
+    try:
+        import torch
+
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    except Exception:
+        return "cpu"
+
+
+def load_runner(*, checkpoint: str | None = None, device: str | None = None, cache_dir: Path | None = None):
+    manifest = json.loads((ROOT / "manifest.json").read_text())
+    ckpt = checkpoint or manifest.get("checkpoint", "")
+    dev = device or _default_device()
+    cdir = Path(cache_dir) if cache_dir is not None else (ROOT / ".cache")
+    cdir.mkdir(parents=True, exist_ok=True)
+    weights = loader.load_weights(checkpoint=ckpt, cache_dir=cdir, device=dev, manifest=manifest)
+    runner = model.build_runner(weights=weights, kernels=kernels, manifest=manifest)
+    return runner, manifest
+
+
+def _encode(text: str, manifest: dict[str, Any]) -> tuple[list[int], Any]:
+    try:
+        from transformers import AutoTokenizer
+
+        tok = AutoTokenizer.from_pretrained(manifest.get("checkpoint", ""), trust_remote_code=True)
+        return [int(x) for x in tok.encode(text)], tok
+    except Exception:
+        vocab = int((manifest.get("architecture") or {}).get("vocab_size", 256))
+        return [b % vocab for b in text.encode("utf-8")] or [1], None
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(description="Run emitted standalone model package")
+    p.add_argument("--prompt", default=None, help="text prompt to tokenize and generate from")
+    p.add_argument("--prompt-ids", default=None, help="comma-separated integer token IDs (skips tokenizer)")
+    p.add_argument("--checkpoint", default=None, help="override checkpoint path from manifest.json")
+    p.add_argument("--device", default=None, help="cuda or cpu (default: auto)")
+    p.add_argument("--max-tokens", type=int, default=32)
+    p.add_argument("--temperature", type=float, default=0.0)
+    a = p.parse_args(argv)
+
+    runner, manifest = load_runner(checkpoint=a.checkpoint, device=a.device)
+    tok = None
+    if a.prompt_ids:
+        prompt_ids = [int(x.strip()) for x in a.prompt_ids.split(",") if x.strip()]
+    else:
+        prompt_ids, tok = _encode(a.prompt or "Hello", manifest)
+
+    out_ids = [int(x) for x in runner.generate(prompt_ids, max_tokens=a.max_tokens, temperature=a.temperature)]
+    text = tok.decode(out_ids, skip_special_tokens=True) if tok is not None else None
+    print(json.dumps({"prompt_tokens": len(prompt_ids), "output_ids": out_ids, "text": text}, indent=2))
+
+
+if __name__ == "__main__":
+    main()
+'''
+
 
 def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -184,9 +265,10 @@ class PrintedPackage:
                 for e in committed_stack
             ]
         (dst / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        (dst / "run.py").write_text(EMITTED_RUN_PY)
         return {
             "emitted_dir": str(dst),
-            "files": list(REQUIRED_FILES),
+            "files": [*REQUIRED_FILES, "run.py"],
             "file_hashes": manifest["file_hashes"],
             "loader_cache_key": manifest["loader_cache_key"],
             "committed_patches": manifest.get("committed_patches", []),

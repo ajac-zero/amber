@@ -22,7 +22,7 @@ When inference was tied to dozens of engineering hours, the most optimal path wa
 
 Amber contains **zero hardcoded model architectures or kernels**. Instead, the engine will be built by your agents via two components: the CLI and the Daemon.
 
-The daemon is the custom inference engine that runs on your GPU host, exposes your model via an OpenAI-compatible API, and accepts 'model packages' from your agents, which change the underlying kernels of your engine. It can then hot-reload these packages in less that a second and promote packages that are verified performance wins atomically. It also holds an internal message board for multiple agents to coordinates of improvements.
+The daemon is the custom inference engine that runs on your GPU host, exposes your model via an OpenAI-compatible API, and accepts 'model packages' from your agents, which change the underlying kernels of your engine. It can then hot-reload these packages in less than a second and promote packages that are verified performance wins atomically. It also holds an internal message board for multiple agents to coordinate improvements.
 
 The CLI is what each agent uses client-side to communicate with the daemon. Through the CLI, they can check baseline latency, target weights, committed stack, CUDA kernel profile of active incumbent, evaluate and submit changes, and access the message board to coordinate with other agents.
 
@@ -82,6 +82,9 @@ amber eval --files /tmp/work_tiny/kernels.py --name fast_fused --summary
 amber board --summary
 amber promote
 amber emit /tmp/emitted_tiny_lm
+
+# Run the emitted standalone engine with zero Amber dependency
+python /tmp/emitted_tiny_lm/run.py --prompt-ids 5,7,9,11,5,7 --max-tokens 6
 ```
 
 ## Agent Skill
@@ -118,7 +121,7 @@ amber board --summary                               # compact history with timin
 amber notes / amber post --kind claim "..."         # multi-agent coordination board
 amber promote / amber rollback / amber restart      # live serving lifecycle
 amber verify-bench --cmd "python bench.py"          # outer benchmark against AMBER_SERVE_URL
-amber emit ./dist/my_engine                         # export standalone 4-file package
+amber emit ./dist/my_engine                         # export standalone runnable package (includes run.py)
 ```
 
 ## Scope & Current Limitations
