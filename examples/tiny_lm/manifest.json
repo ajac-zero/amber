@@ -1,0 +1,53 @@
+{
+  "name": "tiny_lm_example",
+  "checkpoint": "amber/tiny-lm-example",
+  "target_gpu": "CPU-or-CUDA",
+  "keys": [
+    [
+      32,
+      1
+    ],
+    [
+      64,
+      4
+    ]
+  ],
+  "regimes": {
+    "uniform": {
+      "32x1": 0.5,
+      "64x4": 0.5
+    },
+    "interactive_b1": {
+      "32x1": 0.9,
+      "64x4": 0.1
+    },
+    "batch_b4": {
+      "32x1": 0.1,
+      "64x4": 0.9
+    }
+  },
+  "guard_splits": [],
+  "verifier": "corpus_nll",
+  "corpus_splits": {
+    "search": "corpus/search.json",
+    "heldout": "corpus/heldout.json"
+  },
+  "corpus_sha256": {
+    "search": "31068423f54c50b3fb6d0b59ad91a708a2c11b7f1a281b2547c4adc2a75c6654",
+    "heldout": "711ab669f2ecce85c9611d3fe35f5298f6a5f930838fef47e1ee585afc3e67b0"
+  },
+  "max_delta_nll_aggregate": 0.02,
+  "max_delta_nll_per_domain": 0.02,
+  "max_delta_nll_per_doc": 0.05,
+  "max_prefill_decode_parity_agg": 0.01,
+  "max_prefill_decode_parity_doc": 0.03,
+  "min_wrong_prefix_nll_increase": 0.5,
+  "min_zero_state_nll_shift": 0.1,
+  "require_state_sensitivity": true,
+  "architecture": {
+    "vocab_size": 256,
+    "hidden_size": 128,
+    "num_heads": 4,
+    "max_seq_len": 512
+  }
+}

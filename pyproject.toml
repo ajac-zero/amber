@@ -1,0 +1,29 @@
+[project]
+name = "amberlib"
+version = "0.2.0"
+description = "Amber v2: model-agnostic GPU daemon and continual compiler for agent-printed LLM inference engines"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+torch = ["torch"]
+dev = ["torch", "pytest"]
+resin = ["resin", "resin-models-cuda", "torch"]
+
+[project.scripts]
+amber = "amberlib.cli:main"
+amberd = "amberlib.cli:main_daemon"
+
+[project.urls]
+Homepage = "https://github.com/ajac-zero/amber"
+Repository = "https://github.com/ajac-zero/amber"
+Issues = "https://github.com/ajac-zero/amber/issues"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
