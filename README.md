@@ -3,6 +3,8 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/ajac-zero/amber/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/ajac-zero/amber/ci.yml?branch=main&style=flat-square&label=CI" alt="CI" /></a>
+  <a href="https://pypi.org/project/amberlib/"><img src="https://img.shields.io/pypi/v/amberlib?style=flat-square&color=D97706" alt="PyPI" /></a>
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat-square" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/license-MIT-F59E0B?style=flat-square" alt="MIT License" />
 </p>
@@ -21,34 +23,24 @@ When inference was tied to dozens of engineering hours, the most optimal path wa
 Amber contains **zero hardcoded model architectures or kernels**. Instead, coding agents deploy 'model packages' onto a persistent GPU daemon, iterate with fast two-tier hot-reload against a trusted full-vocabulary verifier, collaborate via a shared message board, promote verified wins atomically to a live OpenAI-compatible server, and emit standalone zero-dependency packages.
 
 ```mermaid
-flowchart TB
-    Agents["Coding Agent(s)<br/>(Claude Code / Codex / Amp / custom)"]
-    Clients["Inference Clients<br/>(OpenAI SDK / curl)"]
+flowchart LR
+    Agents["Coding Agent(s)<br/>Claude Code · Codex · Amp"]
+    Clients["Clients<br/>OpenAI SDK · curl"]
 
-    subgraph Daemon["amberd — Single-GPU Daemon"]
+    subgraph Control["amberd Control (:8765)"]
         direction LR
-
-        subgraph Control["Control Plane (:8765)"]
-            direction TB
-            Reload["Two-Tier Reload<br/>• Tier-A fast (kernels.py / model.py)<br/>• Tier-B structural (loader.py)"]
-            Verifier["Trusted CorpusNLLVerifier<br/>• Full-vocab FP32 -log_softmax<br/>• Prefill + cached S=1 decode<br/>• Per-domain & per-doc tails<br/>• Baseline-relative parity & state sensitivity<br/>• Immutable S0 baseline"]
-            Board["Multi-Agent Board<br/>• notes / claims / handoffs<br/>• optimistic base_hash lock"]
-            Reload --> Verifier --> Board
-        end
-
-        subgraph Serving["Serving Plane (:8000)"]
-            direction TB
-            API["OpenAI-Compatible API<br/>• /v1/completions<br/>• /v1/chat/completions<br/>• /v1/models"]
-            Telemetry["Live TelemetryCollector<br/>• CTXxBATCH histogram<br/>• L1 / TV traffic drift"]
-            API --> Telemetry
-        end
-
-        Board -.->|"atomic amber promote<br/>(staging isolated from live)"| API
-        Telemetry -.->|"amber target --from-telemetry"| Control
+        Reload["Two-Tier Reload<br/>fast · structural"] --> Verify["CorpusNLLVerifier<br/>prefill + decode · parity<br/>immutable S0"] --> Board["Agent Board<br/>notes · base_hash"]
     end
 
-    Agents -->|"amber CLI<br/>info · profile · pull · eval · promote · emit"| Control
-    Clients -->|"HTTP requests"| API
+    subgraph Serving["amberd Serving (:8000)"]
+        direction LR
+        API["OpenAI API<br/>/v1/completions<br/>/v1/chat/completions"] --> Tele["Telemetry<br/>traffic drift"]
+    end
+
+    Agents -->|"amber CLI"| Reload
+    Board -.->|"promote"| API
+    Tele -.->|"retarget"| Control
+    Clients -->|"HTTP"| API
 ```
 
 ---
