@@ -55,17 +55,15 @@ pip install amberlib
 pip install "amberlib[torch]"
 ```
 
-Start the daemon with strict multi-agent base locking and redacted held-out verification:
+Start the daemon (listens on `:8765` control / `:8000` serving, with multi-agent base locking and held-out redaction enabled by default):
 
 ```bash
-amberd --host 127.0.0.1 --port 8765 --serve-port 8000 --require-base --redact-heldout
+amberd
 ```
 
 In a second terminal, deploy the included [`examples/tiny_lm`](examples/tiny_lm/) induction-head Transformer (runs on CPU or CUDA with zero downloads), watch `CorpusNLLVerifier` reject a vocab-tail bug and accept a clean vectorized speedup, then promote and emit:
 
 ```bash
-export AMBER_URL=http://127.0.0.1:8765
-
 amber deploy examples/tiny_lm
 amber pull /tmp/work_tiny
 

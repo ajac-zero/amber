@@ -270,13 +270,15 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-drift-samples", type=int, default=5, help="Minimum requests before drift triggers")
     p.add_argument(
         "--require-base",
-        action="store_true",
-        help="require matching --base source_hash on every eval (strict multi-agent safety)",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="require matching --base source_hash on every eval (default: on; pass --no-require-base to disable)",
     )
     p.add_argument(
         "--redact-heldout",
-        action="store_true",
-        help="redact per-doc heldout metrics in eval responses (full metrics stay in server audit log)",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="redact per-doc heldout metrics in eval responses (default: on; pass --no-redact-heldout to disable)",
     )
     return p
 
@@ -323,8 +325,8 @@ def build_parser() -> argparse.ArgumentParser:
     ss.add_argument("--package", type=Path, default=None)
     ss.add_argument("--drift-threshold", type=float, default=0.20)
     ss.add_argument("--min-drift-samples", type=int, default=5)
-    ss.add_argument("--require-base", action="store_true")
-    ss.add_argument("--redact-heldout", action="store_true")
+    ss.add_argument("--require-base", action=argparse.BooleanOptionalAction, default=True)
+    ss.add_argument("--redact-heldout", action=argparse.BooleanOptionalAction, default=True)
 
     sub.add_parser("info", parents=[common], help="inspect GPU, environment, active deployment, and drift summary")
     sub.add_parser("status", parents=[common], help="detailed engine, baseline, incumbent, and stack status")

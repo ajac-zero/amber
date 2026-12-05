@@ -302,7 +302,14 @@ class CorpusNLLRealTorchTests(unittest.TestCase):
                 ),
             }
 
-            daemon = AmberDaemon(host="127.0.0.1", control_port=0, serve_port=0, state_dir=tdp / "state")
+            daemon = AmberDaemon(
+                host="127.0.0.1",
+                control_port=0,
+                serve_port=0,
+                state_dir=tdp / "state",
+                require_base_hash=False,
+                redact_heldout=False,
+            )
             daemon.start_background()
             try:
                 c = DaemonClient(f"http://127.0.0.1:{daemon.control_port}")
