@@ -7,6 +7,8 @@ Requires actual PyTorch (`torch`), e.g.:
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -440,6 +442,26 @@ class CorpusNLLRealTorchTests(unittest.TestCase):
                 self.assertEqual(r_ok["status"], "accepted", r_ok)
                 self.assertAlmostEqual(r_ok["verdicts"]["tolerant"]["decode_delta_nll"], 0.0, places=3)
                 self.assertGreater(r_ok["gain_vs_baseline_pct"], 10.0)
+
+                # Emit standalone package and run run.py in a clean subprocess with no amberlib on PYTHONPATH
+                emit_dir = tdp / "emitted"
+                emitted = c.emit(str(emit_dir))
+                self.assertIn("run.py", emitted["files"])
+                run_py = emit_dir / "run.py"
+                self.assertTrue(run_py.is_file())
+                self.assertFalse(any("amberlib" in ln for ln in run_py.read_text().splitlines() if "import" in ln))
+                env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+                proc = subprocess.run(
+                    [sys.executable, str(run_py), "--prompt-ids", "5,7,9,11,5,7", "--max-tokens", "6"],
+                    cwd=str(emit_dir),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                out = json.loads(proc.stdout)
+                self.assertEqual(out["prompt_tokens"], 6)
+                self.assertEqual(len(out["output_ids"]), 6)
             finally:
                 daemon.stop()
 
