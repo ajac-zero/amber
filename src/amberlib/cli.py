@@ -150,7 +150,11 @@ def format_eval_summary(out: dict[str, Any]) -> str:
     hv = out.get("heldout_verdicts")
     if out.get("status") == "rejected_heldout":
         if isinstance(hv, dict) and hv.get("redacted"):
-            reasons.append("heldout_failed(redacted)")
+            fg = hv.get("failed_gates") or []
+            if fg:
+                reasons.append(f"heldout_failed({','.join(str(x) for x in fg)})")
+            else:
+                reasons.append("heldout_failed(redacted)")
         elif isinstance(hv, dict):
             hvg = hv.get(mode if mode in hv else "tolerant") or {}
             h_r = hvg.get("failure_reasons") or ([hvg["reason"]] if hvg.get("reason") else ["heldout_failed"])
@@ -310,9 +314,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--token", default=os.environ.get("AMBER_TOKEN"), help="optional bearer token (default: $AMBER_TOKEN)"
     )
+    p.add_argument(
+        "--timeout",
+        type=float,
+        default=float(os.environ.get("AMBER_TIMEOUT", "1800")),
+        help="HTTP request timeout in seconds (default: $AMBER_TIMEOUT or 1800)",
+    )
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--url", default=argparse.SUPPRESS)
     common.add_argument("--token", default=argparse.SUPPRESS)
+    common.add_argument("--timeout", type=float, default=argparse.SUPPRESS)
 
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -437,7 +448,7 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument(
         "--cmd", dest="bench_cmd", required=True, help="shell command run on amberd host with AMBER_SERVE_URL set"
     )
-    sv.add_argument("--timeout", type=int, default=600)
+    sv.add_argument("--bench-timeout", dest="bench_timeout", type=int, default=None)
 
     sm = sub.add_parser("emit", parents=[common], help="export winning printed package to standalone directory")
     sm.add_argument("out_dir", type=Path)
@@ -466,7 +477,11 @@ def main(argv=None) -> None:
         daemon.serve_forever()
         return
 
-    c = DaemonClient(a.url, token=a.token)
+    client_timeout = float(a.timeout)
+    bench_timeout = int(a.bench_timeout) if getattr(a, "bench_timeout", None) is not None else int(client_timeout)
+    if a.cmd == "verify-bench":
+        client_timeout = max(client_timeout, float(bench_timeout) + 60.0)
+    c = DaemonClient(a.url, token=a.token, timeout=client_timeout)
     if a.cmd == "info":
         out: Any = c.info()
     elif a.cmd == "status":
@@ -525,7 +540,7 @@ def main(argv=None) -> None:
     elif a.cmd == "restart":
         out = c.restart()
     elif a.cmd == "verify-bench":
-        out = c.verify_bench(a.bench_cmd, timeout_seconds=a.timeout)
+        out = c.verify_bench(a.bench_cmd, timeout_seconds=bench_timeout)
     elif a.cmd == "emit":
         out = c.emit(str(a.out_dir))
     elif a.cmd == "stop":

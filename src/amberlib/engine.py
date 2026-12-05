@@ -61,6 +61,25 @@ class EvalResult:
     worker_degraded: str | None = None  # set when the worker must be recycled (stack is replayed from the board)
 
 
+def _release_gpu_memory() -> None:
+    """Reclaim Python references and cached CUDA allocator blocks on tight-VRAM cards."""
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _is_cuda_oom(exc: BaseException) -> bool:
+    name = type(exc).__name__
+    msg = str(exc).lower()
+    return "outofmemory" in name.lower() or "out of memory" in msg or "cuda error: out of memory" in msg
+
+
 class Engine:
     def __init__(
         self, workload, *, strict=None, tolerant=None, scratch: str = "/tmp/amber_candidates", regime: str | None = None
@@ -516,16 +535,41 @@ class Engine:
         # (e.g. after a failed graph capture) is detected instead of silently benchmarking on it.
         if self.incumbent_ms is None:
             raise RuntimeError("Engine.prepare() must be called before evaluate()")
-        fresh = self._score(self.measure())
+        _release_gpu_memory()
+        try:
+            fresh = self._score(self.measure())
+        except Exception as exc:
+            if not _is_cuda_oom(exc):
+                raise
+            # On tight-VRAM GPUs, reclaim cached blocks once and retry before declaring the worker degraded.
+            _release_gpu_memory()
+            try:
+                fresh = self._score(self.measure())
+            except Exception as retry_exc:
+                self.degraded = f"incumbent re-time failed ({type(retry_exc).__name__}): {retry_exc}"
+                res.status = "worker_degraded"
+                res.worker_degraded = self.degraded
+                res.total_seconds = round(time.monotonic() - t_start, 3)
+                return asdict(res)
         res.incumbent_fresh_ms = fresh
         drift_pct = round((fresh - self.incumbent_ms) / self.incumbent_ms * 100.0, 2)
         res.incumbent_drift_pct = drift_pct
         if drift_pct > self._drift_limit_pct():
-            self.degraded = f"incumbent re-timed {res.incumbent_drift_pct:+.1f}% slower vs its commit-time score"
-            res.status = "worker_degraded"
-            res.worker_degraded = self.degraded
-            res.total_seconds = round(time.monotonic() - t_start, 3)
-            return asdict(res)
+            # Confirm once after a brief settle + memory cleanup so a transient host-CPU spike doesn't force a full restart.
+            _release_gpu_memory()
+            time.sleep(0.5)
+            confirm = self._score(self.measure())
+            confirm_drift = round((confirm - self.incumbent_ms) / self.incumbent_ms * 100.0, 2)
+            res.incumbent_fresh_ms = confirm
+            res.incumbent_drift_pct = confirm_drift
+            fresh = confirm
+            drift_pct = confirm_drift
+            if drift_pct > self._drift_limit_pct():
+                self.degraded = f"incumbent re-timed {res.incumbent_drift_pct:+.1f}% slower vs its commit-time score"
+                res.status = "worker_degraded"
+                res.worker_degraded = self.degraded
+                res.total_seconds = round(time.monotonic() - t_start, 3)
+                return asdict(res)
         base_ms = fresh
         try:
             if replaces:
@@ -560,6 +604,7 @@ class Engine:
                 res.status = "rejected_guard"
             else:
                 t2 = time.monotonic()
+                _release_gpu_memory()
                 res.timings = self.measure()
                 res.score_ms = self._score(res.timings)
                 res.regime_ms = self._regime_ms(res.timings)
@@ -600,7 +645,7 @@ class Engine:
                 try:
                     restore()
                 finally:
-                    gc.collect()
+                    _release_gpu_memory()
                     self.w.recapture()
             if replaces and not committed:
                 try:

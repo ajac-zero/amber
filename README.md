@@ -55,7 +55,8 @@ Install Amber:
 # Client CLI only (zero dependencies, no PyTorch required)
 pip install amberlib
 
-# GPU / model host running amberd
+# GPU / model host running amberd (note: Triton kernels also require a C compiler
+# and Python headers on minimal Linux images, e.g. `apt install gcc python3-dev`)
 pip install "amberlib[torch]"
 ```
 

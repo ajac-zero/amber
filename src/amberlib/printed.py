@@ -114,7 +114,30 @@ def main(argv: list[str] | None = None) -> None:
     else:
         prompt_ids, tok = _encode(a.prompt or "Hello", manifest)
 
-    out_ids = [int(x) for x in runner.generate(prompt_ids, max_tokens=a.max_tokens, temperature=a.temperature)]
+    gen_fn = getattr(runner, "generate", None)
+    if callable(gen_fn):
+        raw = gen_fn(prompt_ids, max_tokens=a.max_tokens, temperature=a.temperature)
+        out_ids = [int(x) for x in (raw.get("token_ids", []) if isinstance(raw, dict) else raw)]
+    else:
+        import torch
+
+        dev = getattr(runner, "device", "cpu")
+        eos = (manifest.get("architecture") or {}).get("eos_token_id")
+        eos_set = {int(x) for x in eos} if isinstance(eos, list) else ({int(eos)} if eos is not None else set())
+        st = [runner.new_state()]
+        logits = runner.forward(torch.tensor([prompt_ids], dtype=torch.long, device=dev), st)
+        out_ids = []
+        for step_i in range(a.max_tokens):
+            if a.temperature > 0.0:
+                probs = torch.softmax(logits.float() / a.temperature, dim=-1)
+                nxt = int(torch.multinomial(probs, 1).item())
+            else:
+                nxt = int(logits.argmax(dim=-1).item())
+            out_ids.append(nxt)
+            if nxt in eos_set:
+                break
+            if step_i + 1 < a.max_tokens:
+                logits = runner.forward(torch.tensor([[nxt]], dtype=torch.long, device=dev), st)
     text = tok.decode(out_ids, skip_special_tokens=True) if tok is not None else None
     print(json.dumps({"prompt_tokens": len(prompt_ids), "output_ids": out_ids, "text": text}, indent=2))
 
@@ -246,8 +269,14 @@ class PrintedPackage:
         return tier, new_mods, prev_sources
 
     def restore_sources(self, prev_sources: dict[str, str], prev_modules: LoadedModules) -> None:
+        discarded = self.modules
         self._sources = dict(prev_sources)
         self.modules = prev_modules
+        if discarded is not None and discarded is not prev_modules:
+            for mod in (discarded.loader, discarded.kernels, discarded.model):
+                name = getattr(mod, "__name__", None)
+                if isinstance(name, str) and name.startswith("amber_printed_"):
+                    sys.modules.pop(name, None)
 
     def emit(self, out_dir: str | Path, committed_stack: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         """Freeze the current package sources + manifest into a standalone directory with zero Amber dependency."""
@@ -321,6 +350,8 @@ class PrintedEngineWorkload:
         self.repack_cache_dir.mkdir(parents=True, exist_ok=True)
         self.tolerant_verifier = _build_verifier(self.manifest)
         self.guard_splits: tuple[str, ...] = tuple(self.manifest.get("guard_splits", ()))
+        if self.manifest.get("drift_limit_pct") is not None:
+            self.drift_limit_pct = float(self.manifest["drift_limit_pct"])
         self.weights: Any = None
         self.runner: Any = None
         self.model: Any = None
@@ -664,6 +695,47 @@ class PrintedEngineWorkload:
             return str(tok.decode(token_ids, skip_special_tokens=True))
         return " ".join(f"t{i}" for i in token_ids)
 
+    def _eos_token_ids(self) -> set[int]:
+        eos_ids: set[int] = set()
+        arch_eos = (self.manifest.get("architecture") or {}).get("eos_token_id")
+        if isinstance(arch_eos, list):
+            eos_ids.update(int(x) for x in arch_eos)
+        elif arch_eos is not None:
+            eos_ids.add(int(arch_eos))
+        tok = self._get_tokenizer()
+        tok_eos = getattr(tok, "eos_token_id", None) if tok is not None else None
+        if isinstance(tok_eos, list):
+            eos_ids.update(int(x) for x in tok_eos)
+        elif tok_eos is not None:
+            eos_ids.add(int(tok_eos))
+        ckpt = self.manifest.get("checkpoint", "")
+        if ckpt:
+            gc_path = Path(ckpt).expanduser() / "generation_config.json"
+            if gc_path.is_file():
+                try:
+                    gc_eos = json.loads(gc_path.read_text()).get("eos_token_id")
+                    if isinstance(gc_eos, list):
+                        eos_ids.update(int(x) for x in gc_eos)
+                    elif gc_eos is not None:
+                        eos_ids.add(int(gc_eos))
+                except Exception:
+                    pass
+        return eos_ids
+
+    def format_chat(self, messages: list[dict[str, Any]]) -> str | list[int]:
+        """Format OpenAI-style chat messages using the model's tokenizer chat template when available."""
+        tok = self._get_tokenizer()
+        if tok is not None and hasattr(tok, "apply_chat_template") and getattr(tok, "chat_template", None):
+            try:
+                rendered = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+                if isinstance(rendered, str):
+                    return rendered
+                if isinstance(rendered, list):
+                    return [int(x) for x in rendered]
+            except Exception:
+                pass
+        return "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages) + "\nassistant:"
+
     def serve_generate(
         self,
         prompt: str | list[int],
@@ -671,8 +743,9 @@ class PrintedEngineWorkload:
         max_tokens: int = 64,
         temperature: float = 0.0,
     ) -> dict[str, Any]:
-        """Run one live serving request and return tokens, text, prompt_tokens, output_tokens, ttft_ms, tpot_ms."""
+        """Run one live serving request and return tokens, text, finish_reason, usage, ttft_ms, tpot_ms."""
         prompt_ids = self.tokenize(prompt)
+        eos_ids = self._eos_token_ids()
         t0 = time.perf_counter()
 
         # Path 1: runner exposes an optimized generate() directly
@@ -681,15 +754,22 @@ class PrintedEngineWorkload:
             out = gen_fn(prompt_ids, max_tokens=max_tokens, temperature=temperature)
             if isinstance(out, dict):
                 out.setdefault("prompt_tokens", len(prompt_ids))
-                out.setdefault("text", self.decode(out.get("token_ids", [])))
+                tok_ids = [int(x) for x in out.get("token_ids", [])]
+                out.setdefault("output_tokens", len(tok_ids))
+                out.setdefault("text", self.decode(tok_ids))
+                if "finish_reason" not in out:
+                    stopped = bool(tok_ids and tok_ids[-1] in eos_ids)
+                    out["finish_reason"] = "stop" if stopped else "length"
                 return out
             t1 = time.perf_counter()
             tok_ids = [int(x) for x in out]
             total_ms = (t1 - t0) * 1000.0
             n_out = max(1, len(tok_ids))
+            stopped = bool(tok_ids and tok_ids[-1] in eos_ids)
             return {
                 "token_ids": tok_ids,
                 "text": self.decode(tok_ids),
+                "finish_reason": "stop" if stopped else "length",
                 "prompt_tokens": len(prompt_ids),
                 "output_tokens": len(tok_ids),
                 "ttft_ms": round(total_ms / n_out, 3),
@@ -718,9 +798,11 @@ class PrintedEngineWorkload:
             ttft_ms = ((first_t or t_end) - t0) * 1000.0
             dec_ms = max(0.0, (t_end - (first_t or t0)) * 1000.0)
             tpot_ms = dec_ms / max(1, len(out_ids) - 1) if len(out_ids) > 1 else ttft_ms
+            stopped = bool(out_ids and out_ids[-1] in eos_ids)
             return {
                 "token_ids": out_ids,
                 "text": self.decode(out_ids),
+                "finish_reason": "stop" if stopped else "length",
                 "prompt_tokens": len(prompt_ids),
                 "output_tokens": len(out_ids),
                 "ttft_ms": round(ttft_ms, 3),
@@ -731,13 +813,13 @@ class PrintedEngineWorkload:
         import torch
 
         dev = getattr(self.runner, "device", "cpu")
-        eos = (self.manifest.get("architecture") or {}).get("eos_token_id")
         st = [self.runner.new_state()]
         logits = self.runner.forward(torch.tensor([prompt_ids], dtype=torch.long, device=dev), st)
         if torch.cuda.is_available() and str(dev).startswith("cuda"):
             torch.cuda.synchronize()
         first_t = time.perf_counter()
         out_ids = []
+        stopped = False
         for step_i in range(max_tokens):
             if temperature > 0.0:
                 probs = torch.softmax(logits.float() / temperature, dim=-1)
@@ -745,7 +827,8 @@ class PrintedEngineWorkload:
             else:
                 nxt = int(logits.argmax(dim=-1).item())
             out_ids.append(nxt)
-            if eos is not None and nxt == int(eos):
+            if nxt in eos_ids:
+                stopped = True
                 break
             if step_i + 1 < max_tokens:
                 logits = self.runner.forward(torch.tensor([[nxt]], dtype=torch.long, device=dev), st)
@@ -758,6 +841,7 @@ class PrintedEngineWorkload:
         return {
             "token_ids": out_ids,
             "text": self.decode(out_ids),
+            "finish_reason": "stop" if stopped else "length",
             "prompt_tokens": len(prompt_ids),
             "output_tokens": len(out_ids),
             "ttft_ms": round(ttft_ms, 3),
