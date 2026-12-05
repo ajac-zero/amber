@@ -9,7 +9,7 @@ You are connected to an **Amber** GPU daemon (`amberd`) via `AMBER_URL` (default
 Amber is completely model-agnostic: it contains no model architectures or kernels. You print, deploy, monitor, and
 continually optimize custom LLM inference engines on the user's GPU.
 
-Install the lightweight zero-dependency client CLI if it is not already on `PATH`:
+Install the lightweight zero-dependency client CLI if it is not already on `PATH` (use `--timeout <sec>` or `AMBER_TIMEOUT` for long-running evals/deploys; default `1800s`):
 
 ```bash
 pip install amberlib

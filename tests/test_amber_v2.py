@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 import tempfile
 import types
@@ -547,6 +548,207 @@ class AmberV2AgnosticTests(unittest.TestCase):
                 audit_log = Path(td) / "state" / "heldout_audit.jsonl"
                 self.assertTrue(audit_log.is_file())
                 self.assertIn("with_base", audit_log.read_text())
+            finally:
+                daemon.stop()
+
+
+class V011HardeningTests(unittest.TestCase):
+    def test_cli_timeout_and_env_default(self):
+        from amberlib.cli import build_parser
+
+        with mock.patch.dict(os.environ, {"AMBER_TIMEOUT": "2400"}, clear=False):
+            c_env = DaemonClient("http://127.0.0.1:8765")
+            self.assertEqual(c_env.timeout, 2400.0)
+            p = build_parser()
+            a_eval = p.parse_args(["eval", "--files", "k.py", "--name", "x", "--timeout", "3600"])
+            self.assertEqual(a_eval.timeout, 3600.0)
+            a_vb = p.parse_args(["verify-bench", "--cmd", "echo ok", "--timeout", "420"])
+            self.assertEqual(a_vb.timeout, 420.0)
+
+    def test_restore_sources_evicts_discarded_sys_modules(self):
+        from amberlib.printed import PrintedPackage
+
+        fake_torch = _make_fake_torch()
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(sys.modules, {"torch": fake_torch}):
+            pkg_dir = Path(td) / "pkg"
+            pkg_dir.mkdir()
+            for k, v in _make_toy_package_files().items():
+                (pkg_dir / k).write_text(v)
+            pkg = PrintedPackage(pkg_dir)
+            orig_mods = pkg.modules
+            _, cand_mods, prev_src = pkg.stage_bundle({"kernels.py": "SLEEP_S = 0.001\nLOGIT_SHIFT = 0.0\n"})
+            cand_names = [cand_mods.loader.__name__, cand_mods.kernels.__name__, cand_mods.model.__name__]
+            for n in cand_names:
+                self.assertIn(n, sys.modules)
+            pkg.restore_sources(prev_src, orig_mods)
+            for n in cand_names:
+                self.assertNotIn(n, sys.modules)
+            self.assertIn(orig_mods.kernels.__name__, sys.modules)
+
+    def test_redacted_heldout_gate_categories_and_summary(self):
+        from amberlib.cli import format_eval_summary
+        from amberlib.daemon import _redacted_gate_categories
+
+        cats = _redacted_gate_categories(
+            {
+                "passed": False,
+                "failure_reasons": [
+                    "cached_decode_domain_delta_nll(0.0267>0.02)",
+                    "non_finite_doc_nll_prefill_secret_doc_12",
+                    "prefill_decode_parity_agg(0.05>0.03)",
+                ],
+            }
+        )
+        self.assertEqual(cats, ["cached_decode_domain_delta_nll", "non_finite_doc_nll", "prefill_decode_parity_agg"])
+        for c in cats:
+            self.assertNotIn("0.0267", c)
+            self.assertNotIn("secret_doc_12", c)
+        summary = format_eval_summary(
+            {
+                "name": "cand_x",
+                "status": "rejected_heldout",
+                "heldout_verdicts": {
+                    "passed": False,
+                    "redacted": True,
+                    "failed_gates": ["cached_decode_domain_delta_nll"],
+                },
+            }
+        )
+        self.assertIn("heldout_failed(cached_decode_domain_delta_nll)", summary)
+
+    def test_engine_transient_drift_confirm_and_oom_recovery(self):
+        from amberlib.engine import Engine
+
+        fake_torch = _make_fake_torch()
+
+        class _FakeW:
+            name = "fake"
+            drift_limit_pct = 8.0
+            min_gain_pct = 0.5
+            guard_splits = ()
+
+            def __init__(self):
+                self.calls = 0
+                self.oom_mode = False
+
+            def keys(self):
+                return [(16, 1)]
+
+            def regimes(self):
+                return {"uniform": {(16, 1): 1.0}}
+
+            def setup(self):
+                pass
+
+            def forward(self, k, split):
+                return [_FakeTensor([[1.0, 2.0]])]
+
+            def quality(self, k, split, out):
+                return None
+
+            def error_scale(self, k, split):
+                return None
+
+            def timed(self, k):
+                return lambda: None
+
+            def recapture(self):
+                pass
+
+            def close(self):
+                pass
+
+        with mock.patch.dict(sys.modules, {"torch": fake_torch}), mock.patch("amberlib.engine.time.sleep"):
+            w = _FakeW()
+            eng = Engine(w)
+            seq = [
+                [{"key": "16x1", "median_ms": 10.0, "cv_pct": 0.1, "iters": 5}],  # prepare
+                [{"key": "16x1", "median_ms": 12.0, "cv_pct": 0.1, "iters": 5}],  # transient +20% spike
+                [{"key": "16x1", "median_ms": 10.0, "cv_pct": 0.1, "iters": 5}],  # confirm recovers -> OK!
+                [{"key": "16x1", "median_ms": 10.0, "cv_pct": 0.1, "iters": 5}],  # candidate timing (no gain)
+            ]
+
+            def fake_measure(*_a, **_kw):
+                if w.oom_mode:
+                    raise RuntimeError("CUDA out of memory. Tried to allocate 256 MiB")
+                return seq.pop(0)
+
+            eng.measure = fake_measure  # type: ignore[method-assign]
+            eng.prepare()
+            # Transient spike on first re-time confirms clean on retry -> does NOT mark worker_degraded!
+            r1 = eng.evaluate("noop", None, commit=False)
+            self.assertEqual(r1["status"], "rejected_no_gain")
+            self.assertIsNone(eng.degraded)
+
+            # Persistent CUDA OOM on incumbent re-time returns worker_degraded cleanly instead of raising!
+            w.oom_mode = True
+            r2 = eng.evaluate("oom_cand", None, commit=False)
+            self.assertEqual(r2["status"], "worker_degraded")
+            self.assertIn("out of memory", (r2.get("worker_degraded") or "").lower())
+
+    def test_chat_template_and_eos_finish_reason_in_serving(self):
+        from amberlib.printed import PrintedEngineWorkload
+
+        class _FakeTok:
+            chat_template = "mock-template"
+            eos_token_id = 42
+
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+                return f"<|im_start|>{messages[-1]['content']}<|im_end|><|im_start|>assistant\n"
+
+            def encode(self, text):
+                return [1, 2, 3] if "<|im_start|>" in text else [9, 9]
+
+            def decode(self, ids, skip_special_tokens=True):
+                return f"decoded:{ids}"
+
+        fake_torch = _make_fake_torch()
+        files = _make_toy_package_files()
+        # Replace generate() so chat-template prompt (starts with token 1) hits EOS=42 while raw prompt hits max_tokens
+        files["model.py"] = files["model.py"].replace(
+            "        out = [42] * min(max_tokens, 4)\n"
+            "        return {'token_ids': out, 'text': f'ok layout={self.weights[\"layout\"]}', 'prompt_tokens': len(prompt_ids), 'output_tokens': len(out), 'ttft_ms': 12.5, 'tpot_ms': 3.2}",
+            "        return ([11, 42] if (prompt_ids and prompt_ids[0] == 1) else [11, 22, 33])[:max_tokens]",
+        )
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.dict(sys.modules, {"torch": fake_torch}),
+            mock.patch("amberlib.engine.DRIFT_LIMIT_PCT", 25.0),
+        ):
+            daemon = AmberDaemon(
+                host="127.0.0.1",
+                control_port=0,
+                serve_port=0,
+                state_dir=Path(td) / "state",
+            )
+            daemon.start_background()
+            try:
+                ctrl = DaemonClient(f"http://127.0.0.1:{daemon.control_port}")
+                ctrl.deploy(files=files)
+                assert isinstance(daemon.state.workload, PrintedEngineWorkload)
+                daemon.state.workload._tokenizer = _FakeTok()
+
+                def post_serve(path: str, payload: dict):
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{daemon.serve_port}{path}",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                # Chat completions uses apply_chat_template -> prompt starts with 1 -> hits EOS 42 -> finish_reason="stop"
+                chat_res = post_serve(
+                    "/v1/chat/completions",
+                    {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 5},
+                )
+                self.assertEqual(chat_res["choices"][0]["finish_reason"], "stop")
+                self.assertIn("42", chat_res["choices"][0]["message"]["content"])
+
+                # Raw completions doesn't hit EOS -> finish_reason="length"
+                cmpl_res = post_serve("/v1/completions", {"prompt": "raw", "max_tokens": 3})
+                self.assertEqual(cmpl_res["choices"][0]["finish_reason"], "length")
             finally:
                 daemon.stop()
 

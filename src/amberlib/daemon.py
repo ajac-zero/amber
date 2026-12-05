@@ -33,10 +33,26 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from . import __version__
 from .engine import Engine
 from .printed import REQUIRED_FILES, PrintedEngineWorkload
 from .telemetry import TelemetryCollector
 from .worker import JsonBoard
+
+
+def _redacted_gate_categories(hv_gate: dict[str, Any]) -> list[str]:
+    """Extract only high-level failing gate class names (zero doc IDs, domain names, or numeric values)."""
+    raw = hv_gate.get("failure_reasons") or ([hv_gate["reason"]] if hv_gate.get("reason") else [])
+    cats: list[str] = []
+    for item in raw:
+        s = str(item).split("(", 1)[0].strip()
+        for prefix in ("doc_shape_mismatch", "non_finite_doc_nll"):
+            if s.startswith(prefix):
+                s = prefix
+                break
+        if s and s not in cats:
+            cats.append(s)
+    return cats
 
 
 def _env_info() -> dict[str, Any]:
@@ -135,7 +151,7 @@ class AmberDaemonState:
         with self.lock:
             tel = self.telemetry.snapshot()
             return {
-                "amber_version": "0.1.0",
+                "amber_version": __version__,
                 "serve_url": self.serve_url,
                 "environment": _env_info(),
                 "deployed": self.active_deployment,
@@ -596,10 +612,14 @@ class AmberDaemonState:
                     )
                 hv = res["heldout_verdicts"]
                 gate_key = mode if mode in hv else "tolerant"
-                res["heldout_verdicts"] = {
-                    "passed": bool((hv.get(gate_key) or {}).get("passed", False)),
-                    "redacted": True,
-                }
+                hv_gate = hv.get(gate_key) or {}
+                passed = bool(hv_gate.get("passed", False))
+                redacted_hv: dict[str, Any] = {"passed": passed, "redacted": True}
+                if not passed:
+                    failed_gates = _redacted_gate_categories(hv_gate)
+                    if failed_gates:
+                        redacted_hv["failed_gates"] = failed_gates
+                res["heldout_verdicts"] = redacted_hv
             entries = list(self.board.get("entries", []))
             verdicts = res.get("verdicts") or {}
             tol_v = verdicts.get("tolerant") or {}
@@ -625,7 +645,11 @@ class AmberDaemonState:
             hv = res.get("heldout_verdicts")
             if res.get("status") == "rejected_heldout":
                 if isinstance(hv, dict) and hv.get("redacted"):
-                    failure_reasons.append("heldout_failed(redacted)")
+                    fg = hv.get("failed_gates") or []
+                    if fg:
+                        failure_reasons.append(f"heldout_failed({','.join(str(x) for x in fg)})")
+                    else:
+                        failure_reasons.append("heldout_failed(redacted)")
                 elif isinstance(hv, dict):
                     hv_gate = hv.get(mode if mode in hv else "tolerant") or {}
                     h_reasons = hv_gate.get("failure_reasons") or (
@@ -713,6 +737,34 @@ class AmberDaemonState:
         return rec
 
     # ------------------------------------------------------------------ Serving Plane execution
+    def serve_chat_completion(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        max_tokens: int = 64,
+        temperature: float = 0.0,
+    ) -> dict[str, Any]:
+        with self._inflight_lock:
+            self._inflight += 1
+            conc = self._inflight
+        try:
+            with self.lock:
+                _, w = self._require_deployed()
+                self._ensure_mode("promoted")
+                prompt = w.format_chat(messages)
+                out = w.serve_generate(prompt, max_tokens=max_tokens, temperature=temperature)
+            self.telemetry.record(
+                prompt_tokens=int(out["prompt_tokens"]),
+                output_tokens=int(out["output_tokens"]),
+                concurrency=conc,
+                ttft_ms=float(out["ttft_ms"]),
+                tpot_ms=float(out["tpot_ms"]),
+            )
+            return out
+        finally:
+            with self._inflight_lock:
+                self._inflight -= 1
+
     def serve_completion(
         self,
         prompt: str | list[int],
@@ -949,7 +1001,13 @@ class _ServingHandler(BaseHTTPRequestHandler):
                         "object": "text_completion",
                         "created": now,
                         "model": dep["name"],
-                        "choices": [{"index": 0, "text": res["text"], "finish_reason": "length"}],
+                        "choices": [
+                            {
+                                "index": 0,
+                                "text": res["text"],
+                                "finish_reason": res.get("finish_reason", "length"),
+                            }
+                        ],
                         "usage": {
                             "prompt_tokens": res["prompt_tokens"],
                             "completion_tokens": res["output_tokens"],
@@ -962,10 +1020,7 @@ class _ServingHandler(BaseHTTPRequestHandler):
 
             if parsed.path == "/v1/chat/completions":
                 messages = body.get("messages", [])
-                prompt_text = (
-                    "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages) + "\nassistant:"
-                )
-                res = self.server.state.serve_completion(prompt_text, max_tokens=max_tokens, temperature=temperature)
+                res = self.server.state.serve_chat_completion(messages, max_tokens=max_tokens, temperature=temperature)
                 _send_json(
                     self,
                     200,
@@ -978,7 +1033,7 @@ class _ServingHandler(BaseHTTPRequestHandler):
                             {
                                 "index": 0,
                                 "message": {"role": "assistant", "content": res["text"]},
-                                "finish_reason": "length",
+                                "finish_reason": res.get("finish_reason", "length"),
                             }
                         ],
                         "usage": {
@@ -1069,10 +1124,12 @@ class AmberDaemon:
 class DaemonClient:
     """Stdlib HTTP client for `amber` CLI talking to `amberd`."""
 
-    def __init__(self, url: str, *, token: str | None = None, timeout: float = 900.0):
+    def __init__(self, url: str, *, token: str | None = None, timeout: float | None = None):
         self.url = url.rstrip("/")
         self.token = token
-        self.timeout = timeout
+        if timeout is None:
+            timeout = float(os.environ.get("AMBER_TIMEOUT", "1800"))
+        self.timeout = float(timeout)
 
     def _req(self, method: str, path: str, body: dict[str, Any] | None = None) -> Any:
         headers = {"Accept": "application/json"}
