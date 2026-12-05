@@ -10,13 +10,11 @@ A self-contained 2-layer causal induction-head Transformer in plain PyTorch (no 
 
 Terminal 1 (daemon):
 ```bash
-amberd --host 127.0.0.1 --port 8765 --serve-port 8000 --require-base --redact-heldout
+amberd
 ```
 
 Terminal 2 (agent / developer CLI):
 ```bash
-export AMBER_URL=http://127.0.0.1:8765
-
 amber deploy examples/tiny_lm
 amber pull /tmp/work_tiny
 

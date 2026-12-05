@@ -80,8 +80,8 @@ class AmberDaemonState:
         serve_url: str = "http://127.0.0.1:8000",
         drift_threshold: float = 0.20,
         min_samples_for_drift: int = 5,
-        require_base_hash: bool = False,
-        redact_heldout: bool = False,
+        require_base_hash: bool = True,
+        redact_heldout: bool = True,
     ):
         self.state_dir = Path(state_dir or (Path.home() / ".amber" / "state")).expanduser().resolve()
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -1010,8 +1010,8 @@ class AmberDaemon:
         initial_package: str | Path | None = None,
         drift_threshold: float = 0.20,
         min_samples_for_drift: int = 5,
-        require_base_hash: bool = False,
-        redact_heldout: bool = False,
+        require_base_hash: bool = True,
+        redact_heldout: bool = True,
     ):
         self.host = host
         self.token = token

@@ -85,7 +85,7 @@ When you run `amber eval --files ./work/kernels.py ...`, Amber automatically sen
    - Full-vocabulary FP32 `-log_softmax` ΔNLL across **prefill + cached `S=1` decode** (aggregate, per-domain, and worst single document)
    - **Baseline-relative prefill-vs-decode parity** (`candidate <= baseline_floor + margin`)
    - **State sensitivity** (wrong-prefix and zero-state probes)
-   - **Redacted held-out split** (when `amberd --redact-heldout` is enabled)
+   - **Redacted held-out split** (enabled by default in `amberd`)
 
 ## 6. Promote, Verify & Emit
 

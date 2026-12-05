@@ -335,6 +335,11 @@ class AmberV2AgnosticTests(unittest.TestCase):
         dp = build_daemon_parser()
         da = dp.parse_args(["--port", "9000", "--serve-port", "8001"])
         self.assertEqual((da.port, da.serve_port), (9000, 8001))
+        self.assertTrue(da.require_base)
+        self.assertTrue(da.redact_heldout)
+        da_off = dp.parse_args(["--no-require-base", "--no-redact-heldout"])
+        self.assertFalse(da_off.require_base)
+        self.assertFalse(da_off.redact_heldout)
         cp = build_parser()
         ca = cp.parse_args(["eval", "--files", "kernels.py", "--name", "k1"])
         self.assertEqual(ca.mode, "tolerant")
@@ -362,6 +367,8 @@ class AmberV2AgnosticTests(unittest.TestCase):
                 state_dir=Path(td) / "state",
                 drift_threshold=0.25,
                 min_samples_for_drift=4,
+                require_base_hash=False,
+                redact_heldout=False,
             )
             daemon.start_background()
             try:
