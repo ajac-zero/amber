@@ -43,8 +43,6 @@ flowchart LR
     Clients -->|"HTTP"| API
 ```
 
----
-
 ## Quickstart
 
 Install Amber:
@@ -84,8 +82,6 @@ amber promote
 amber emit /tmp/emitted_tiny_lm
 ```
 
----
-
 ## Agent Skill
 
 Amber ships an open [Agent Skill](https://skills.sh) at [`skills/amber/SKILL.md`](skills/amber/SKILL.md) that teaches Claude Code, Codex, Amp, Cursor, OpenCode, and other coding agents how to deploy, profile, optimize, and collaborate on a live `amberd` instance.
@@ -103,8 +99,6 @@ npx skills use ajac-zero/amber@amber --agent claude-code
 ```
 
 Once installed, point your agent at `AMBER_URL=http://<gpu-host>:8765` and let it iterate through `amber profile`, `amber pull`, `amber eval`, `amber board`, and `amber promote`.
-
----
 
 ## CLI Overview
 
@@ -125,8 +119,6 @@ amber verify-bench --cmd "python bench.py"          # outer benchmark against AM
 amber emit ./dist/my_engine                         # export standalone 4-file package
 ```
 
----
-
 ## Scope & Current Limitations
 
 Amber is intentionally narrow and honest about what it does and does not do *today*:
@@ -135,8 +127,6 @@ Amber is intentionally narrow and honest about what it does and does not do *tod
 * **Serving concurrency:** `:8000` serves requests through the deployed package's `generate()` (single-request unless your package wraps a continuous-batching engine).
 * **Single-step timing:** Timing measures `ms/step` per `(ctx, batch)` shape, not effective `ms/committed_token` for speculative decoding (MTP/EAGLE).
 * **Python package slots:** Editable tracked files are `loader.py`, `model.py`, `kernels.py` (agents can still compile inline CUDA via `torch.utils.cpp_extension.load_inline`, but standalone `.cu` files are not tracked as separate slots yet).
-
----
 
 ## Development
 
@@ -164,8 +154,6 @@ uv build
 ```
 
 All four checks (`lint`, `typecheck`, `test`, `build`) run automatically in [GitHub Actions CI](https://github.com/ajac-zero/amber/actions/workflows/ci.yml) and are required on pull requests to `main`.
-
----
 
 ## Credits
 
