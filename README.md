@@ -43,12 +43,12 @@ flowchart TB
             API --> Telemetry
         end
 
-        Board -. "atomic `amber promote`<br/>(staging isolated from live)" .-> API
-        Telemetry -. "`amber target --from-telemetry`" .-> Control
+        Board -.->|"atomic amber promote<br/>(staging isolated from live)"| API
+        Telemetry -.->|"amber target --from-telemetry"| Control
     end
 
-    Agents -- "`amber` CLI<br/>info · profile · pull · eval · promote · emit" --> Control
-    Clients -- "HTTP requests" --> API
+    Agents -->|"amber CLI<br/>info · profile · pull · eval · promote · emit"| Control
+    Clients -->|"HTTP requests"| API
 ```
 
 ---
