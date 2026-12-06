@@ -667,14 +667,73 @@ class PrintedEngineWorkload:
         return self.package.emit(out_dir, committed_stack=committed_stack)
 
     # ------------------------------------------------------------------ Live Serving Plane helper
-    def _get_tokenizer(self):
+    def _discover_chat_template(self) -> str | None:
+        """Discover a Jinja chat template from manifest or checkpoint directory (including nested compat dirs)."""
+        manifest_tmpl = self.manifest.get("chat_template")
+        if isinstance(manifest_tmpl, str) and manifest_tmpl.strip():
+            raw = manifest_tmpl.strip()
+            for base in (self.package.root, Path(self.manifest.get("checkpoint", "")).expanduser()):
+                cand = (base / raw) if not Path(raw).is_absolute() else Path(raw)
+                if cand.is_file():
+                    try:
+                        return cand.read_text(encoding="utf-8")
+                    except Exception:
+                        pass
+            if "{{" in raw or "{%" in raw:
+                return raw
+
+        ckpt = self.manifest.get("checkpoint", "")
+        if not ckpt:
+            return None
+        ckpt_dir = Path(ckpt).expanduser()
+        if not ckpt_dir.is_dir():
+            return None
+
+        jinja_candidates: list[Path] = [
+            ckpt_dir / "chat_template.jinja",
+            ckpt_dir / "tokenizer-compat" / "chat_template.jinja",
+        ]
+        try:
+            for sub in sorted(ckpt_dir.glob("*/chat_template.jinja")):
+                if sub not in jinja_candidates:
+                    jinja_candidates.append(sub)
+        except Exception:
+            pass
+        for path in jinja_candidates:
+            if path.is_file():
+                try:
+                    text = path.read_text(encoding="utf-8")
+                    if text.strip():
+                        return text
+                except Exception:
+                    pass
+
+        for cfg_path in (
+            ckpt_dir / "tokenizer_config.json",
+            ckpt_dir / "tokenizer-compat" / "tokenizer_config.json",
+        ):
+            if cfg_path.is_file():
+                try:
+                    tmpl = json.loads(cfg_path.read_text(encoding="utf-8")).get("chat_template")
+                    if isinstance(tmpl, str) and tmpl.strip():
+                        return tmpl
+                except Exception:
+                    pass
+        return None
+
+    def _get_tokenizer(self) -> Any:
         if self._tokenizer is not None:
             return self._tokenizer
         ckpt = self.manifest.get("checkpoint", "")
         if ckpt and Path(ckpt).expanduser().is_dir():
             try:
                 AutoTokenizer = importlib.import_module("transformers").AutoTokenizer
-                self._tokenizer = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=True)
+                tok: Any = AutoTokenizer.from_pretrained(ckpt, trust_remote_code=True)
+                if not getattr(tok, "chat_template", None):
+                    discovered = self._discover_chat_template()
+                    if discovered:
+                        tok.chat_template = discovered
+                self._tokenizer = tok
                 return self._tokenizer
             except Exception:
                 return None
@@ -725,15 +784,20 @@ class PrintedEngineWorkload:
     def format_chat(self, messages: list[dict[str, Any]]) -> str | list[int]:
         """Format OpenAI-style chat messages using the model's tokenizer chat template when available."""
         tok = self._get_tokenizer()
-        if tok is not None and hasattr(tok, "apply_chat_template") and getattr(tok, "chat_template", None):
-            try:
-                rendered = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-                if isinstance(rendered, str):
-                    return rendered
-                if isinstance(rendered, list):
-                    return [int(x) for x in rendered]
-            except Exception:
-                pass
+        if tok is not None and hasattr(tok, "apply_chat_template"):
+            if not getattr(tok, "chat_template", None):
+                discovered = self._discover_chat_template()
+                if discovered:
+                    tok.chat_template = discovered
+            if getattr(tok, "chat_template", None):
+                try:
+                    rendered = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+                    if isinstance(rendered, str):
+                        return rendered
+                    if isinstance(rendered, list):
+                        return [int(x) for x in rendered]
+                except Exception:
+                    pass
         return "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages) + "\nassistant:"
 
     def serve_generate(
@@ -752,20 +816,25 @@ class PrintedEngineWorkload:
         gen_fn = getattr(self.runner, "generate", None)
         if callable(gen_fn):
             out = gen_fn(prompt_ids, max_tokens=max_tokens, temperature=temperature)
+            t1 = time.perf_counter()
+            total_ms = (t1 - t0) * 1000.0
             if isinstance(out, dict):
                 out.setdefault("prompt_tokens", len(prompt_ids))
                 tok_ids = [int(x) for x in out.get("token_ids", [])]
                 out.setdefault("output_tokens", len(tok_ids))
                 out.setdefault("text", self.decode(tok_ids))
+                n_out = max(1, len(tok_ids))
+                out.setdefault("ttft_ms", round(total_ms / n_out, 3))
+                out.setdefault("tpot_ms", round(total_ms / n_out, 3))
                 if "finish_reason" not in out:
-                    stopped = bool(tok_ids and tok_ids[-1] in eos_ids)
+                    stopped = bool(
+                        (tok_ids and tok_ids[-1] in eos_ids) or (max_tokens > 0 and len(tok_ids) < max_tokens)
+                    )
                     out["finish_reason"] = "stop" if stopped else "length"
                 return out
-            t1 = time.perf_counter()
             tok_ids = [int(x) for x in out]
-            total_ms = (t1 - t0) * 1000.0
             n_out = max(1, len(tok_ids))
-            stopped = bool(tok_ids and tok_ids[-1] in eos_ids)
+            stopped = bool((tok_ids and tok_ids[-1] in eos_ids) or (max_tokens > 0 and len(tok_ids) < max_tokens))
             return {
                 "token_ids": tok_ids,
                 "text": self.decode(tok_ids),
@@ -798,7 +867,7 @@ class PrintedEngineWorkload:
             ttft_ms = ((first_t or t_end) - t0) * 1000.0
             dec_ms = max(0.0, (t_end - (first_t or t0)) * 1000.0)
             tpot_ms = dec_ms / max(1, len(out_ids) - 1) if len(out_ids) > 1 else ttft_ms
-            stopped = bool(out_ids and out_ids[-1] in eos_ids)
+            stopped = bool((out_ids and out_ids[-1] in eos_ids) or (max_tokens > 0 and len(out_ids) < max_tokens))
             return {
                 "token_ids": out_ids,
                 "text": self.decode(out_ids),
