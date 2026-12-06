@@ -25,9 +25,12 @@ import argparse
 import json
 import os
 import sys
+import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
+from .bootstrap import resolve_package_spec, scaffold_hf_package
 from .daemon import AmberDaemon, DaemonClient
 from .printed import EDITABLE_FILES, REQUIRED_FILES, encode_bundle_patch
 
@@ -284,6 +287,23 @@ def build_daemon_parser() -> argparse.ArgumentParser:
         default=True,
         help="redact per-doc heldout metrics in eval responses (default: on; pass --no-redact-heldout to disable)",
     )
+    p.add_argument(
+        "--serve-first",
+        action="store_true",
+        help="boot :8000 immediately after loading weights and defer S0 baseline/corpus prep until first eval or `amber prepare`",
+    )
+    p.add_argument(
+        "--max-batch",
+        type=int,
+        default=None,
+        help="max concurrent decode batch slots for the serving scheduler (default: manifest max_batch_size or 4)",
+    )
+    p.add_argument(
+        "--prefix-cache-size",
+        type=int,
+        default=4,
+        help="max multi-turn KV prefix cache entries (default: 4; 0 disables)",
+    )
     return p
 
 
@@ -296,12 +316,124 @@ def main_daemon(argv=None) -> None:
         state_dir=a.state_dir,
         token=a.token,
         initial_package=a.package,
+        prepare_baseline=not a.serve_first,
         drift_threshold=a.drift_threshold,
         min_samples_for_drift=a.min_drift_samples,
         require_base_hash=a.require_base,
         redact_heldout=a.redact_heldout,
+        max_batch_size=a.max_batch,
+        prefix_cache_size=a.prefix_cache_size,
     )
     daemon.serve_forever()
+
+
+def _run_chat_client(
+    *,
+    serve_url: str,
+    system: str | None,
+    max_tokens: int,
+    temperature: float,
+    top_p: float,
+    top_k: int,
+    min_p: float,
+    stream: bool,
+    once_prompt: str | None = None,
+) -> None:
+    base = serve_url.rstrip("/")
+    messages: list[dict[str, str]] = []
+    if system:
+        messages.append({"role": "system", "content": system})
+
+    def _send_turn(user_text: str) -> None:
+        messages.append({"role": "user", "content": user_text})
+        payload: dict[str, Any] = {
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "top_p": top_p,
+            "top_k": top_k,
+            "min_p": min_p,
+            "stream": stream,
+        }
+        if stream:
+            payload["stream_options"] = {"include_usage": True}
+        req = urllib.request.Request(
+            f"{base}/v1/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        t0 = time.perf_counter()
+        chunks: list[str] = []
+        usage: dict[str, Any] = {}
+        metrics: dict[str, Any] = {}
+        if stream:
+            with urllib.request.urlopen(req, timeout=600) as resp:
+                for raw_line in resp:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == "[DONE]":
+                        break
+                    ev = json.loads(data_str)
+                    if ev.get("usage"):
+                        usage = ev["usage"]
+                    if ev.get("amber_metrics"):
+                        metrics = ev["amber_metrics"]
+                    for ch in ev.get("choices") or []:
+                        piece = (ch.get("delta") or {}).get("content") or ""
+                        if piece:
+                            chunks.append(piece)
+                            sys.stdout.write(piece)
+                            sys.stdout.flush()
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+            reply = "".join(chunks)
+        else:
+            with urllib.request.urlopen(req, timeout=600) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            reply = str((body["choices"][0].get("message") or {}).get("content") or "")
+            usage = body.get("usage") or {}
+            metrics = body.get("amber_metrics") or {}
+            print(reply)
+        elapsed = max(1e-6, time.perf_counter() - t0)
+        messages.append({"role": "assistant", "content": reply})
+        out_tok = int(usage.get("completion_tokens", 0))
+        cached = int(
+            metrics.get("cached_tokens") or (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+        )
+        ttft = metrics.get("ttft_ms")
+        tpot = metrics.get("tpot_ms")
+        tps = (1000.0 / float(tpot)) if (tpot and float(tpot) > 0) else (out_tok / elapsed if out_tok else 0.0)
+        stats_parts = [f"{out_tok} tok", f"{tps:.1f} tok/s"]
+        if ttft is not None:
+            stats_parts.append(f"TTFT {float(ttft):.0f}ms")
+        if cached:
+            stats_parts.append(f"cached {cached} tok")
+        sys.stderr.write(f"[{' | '.join(stats_parts)}]\n")
+        sys.stderr.flush()
+
+    if once_prompt is not None:
+        _send_turn(once_prompt)
+        return
+
+    print(f"Connected to {base} (type /clear to reset, /quit to exit)")
+    while True:
+        try:
+            user_text = input("\n> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not user_text:
+            continue
+        if user_text in ("/quit", "/exit"):
+            break
+        if user_text == "/clear":
+            messages = [{"role": "system", "content": system}] if system else []
+            print("(cleared conversation)")
+            continue
+        _send_turn(user_text)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -327,17 +459,77 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    # Convenience alias: `amber serve` launches amberd directly
+    # Enthusiast one-command runner: `amber run <hf-model | local-pkg | github:owner/repo/path>`
+    srun = sub.add_parser(
+        "run",
+        parents=[common],
+        help="instant serve-first boot for a HuggingFace model, local Amber package, or shared github:/https: engine",
+    )
+    srun.add_argument("spec", help="HuggingFace model ID, local package/checkpoint dir, or github:/https: engine URL")
+    srun.add_argument("--host", default="127.0.0.1")
+    srun.add_argument("--port", type=int, default=8000, help="OpenAI serving HTTP port (default: 8000)")
+    srun.add_argument("--control-port", type=int, default=8765, help="Agent control-plane HTTP port (default: 8765)")
+    srun.add_argument("--quant", choices=["none", "w4a16", "w8a16"], default="none")
+    srun.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
+    srun.add_argument("--max-batch", type=int, default=4, help="max concurrent decode slots (default: 4)")
+    srun.add_argument("--prefix-cache-size", type=int, default=4)
+    srun.add_argument("--state-dir", type=Path, default=None)
+    srun.add_argument("--cache-dir", type=Path, default=None)
+    srun.add_argument("--prepare", action="store_true", help="run S0 baseline/corpus prep synchronously before serving")
+    srun.add_argument(
+        "--build-corpus",
+        action="store_true",
+        help="auto-build multi-domain calibration corpus when scaffolding an HF starter package",
+    )
+    srun.add_argument("--drift-threshold", type=float, default=0.20)
+    srun.add_argument("--min-drift-samples", type=int, default=5)
+    srun.add_argument("--require-base", action=argparse.BooleanOptionalAction, default=True)
+    srun.add_argument("--redact-heldout", action=argparse.BooleanOptionalAction, default=True)
+
+    # Convenience alias: `amber serve` launches amberd directly (optionally resolving a positional spec)
     ss = sub.add_parser("serve", parents=[common], help="start amberd (control + serving daemon)")
+    ss.add_argument("spec", nargs="?", default=None, help="optional model ID, package dir, or engine URL")
     ss.add_argument("--host", default="127.0.0.1")
     ss.add_argument("--port", type=int, default=8765)
     ss.add_argument("--serve-port", type=int, default=8000)
     ss.add_argument("--state-dir", type=Path, default=None)
     ss.add_argument("--package", type=Path, default=None)
+    ss.add_argument("--quant", choices=["none", "w4a16", "w8a16"], default="none")
+    ss.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
+    ss.add_argument("--serve-first", action="store_true", help="open :8000 immediately and defer baseline prep")
+    ss.add_argument("--max-batch", type=int, default=None)
+    ss.add_argument("--prefix-cache-size", type=int, default=4)
     ss.add_argument("--drift-threshold", type=float, default=0.20)
     ss.add_argument("--min-drift-samples", type=int, default=5)
     ss.add_argument("--require-base", action=argparse.BooleanOptionalAction, default=True)
     ss.add_argument("--redact-heldout", action=argparse.BooleanOptionalAction, default=True)
+
+    # Scaffold a 4-file editable HF starter package without starting the daemon
+    sinit = sub.add_parser("init", parents=[common], help="scaffold a 4-file Amber package from a HuggingFace model")
+    sinit.add_argument("model", help="HuggingFace model ID or local checkpoint directory")
+    sinit.add_argument("-o", "--out-dir", type=Path, required=True, help="output package directory")
+    sinit.add_argument("--quant", choices=["none", "w4a16", "w8a16"], default="none")
+    sinit.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16")
+    sinit.add_argument("--max-batch", type=int, default=4)
+    sinit.add_argument("--build-corpus", action="store_true", help="also generate auto multi-domain corpus splits")
+
+    # Interactive terminal chat client talking to the OpenAI Serving Plane (:8000)
+    schat = sub.add_parser("chat", parents=[common], help="interactive streaming chat client for amberd :8000")
+    schat.add_argument(
+        "--serve-url",
+        default=os.environ.get("AMBER_SERVE_URL", "http://127.0.0.1:8000"),
+        help="OpenAI serving plane URL (default: $AMBER_SERVE_URL or http://127.0.0.1:8000)",
+    )
+    schat.add_argument("--system", default=None, help="optional system prompt")
+    schat.add_argument("--prompt", default=None, help="single-turn non-interactive prompt")
+    schat.add_argument("--max-tokens", type=int, default=512)
+    schat.add_argument("--temperature", type=float, default=0.7)
+    schat.add_argument("--top-p", type=float, default=0.9)
+    schat.add_argument("--top-k", type=int, default=0)
+    schat.add_argument("--min-p", type=float, default=0.0)
+    schat.add_argument("--no-stream", action="store_true", help="disable SSE streaming")
+
+    sub.add_parser("prepare", parents=[common], help="run S0 baseline and corpus-NLL prep on a serve-first daemon")
 
     sub.add_parser("info", parents=[common], help="inspect GPU, environment, active deployment, and drift summary")
     sub.add_parser("status", parents=[common], help="detailed engine, baseline, incumbent, and stack status")
@@ -358,6 +550,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--remote-path",
         action="store_true",
         help="treat package_dir as a path already on the amberd host instead of uploading files",
+    )
+    sd.add_argument(
+        "--serve-first",
+        action="store_true",
+        help="open :8000 immediately after weight load and defer S0 baseline/corpus prep",
     )
 
     stg = sub.add_parser(
@@ -461,18 +658,87 @@ def main(argv=None) -> None:
     p = build_parser()
     a = p.parse_args(argv)
 
+    if a.cmd == "init":
+        pkg_dir = scaffold_hf_package(
+            a.model,
+            a.out_dir,
+            quant=a.quant,
+            dtype=a.dtype,
+            max_batch_size=a.max_batch,
+            build_corpus=a.build_corpus,
+        )
+        print(json.dumps({"scaffolded": str(pkg_dir), "model": a.model, "quant": a.quant, "dtype": a.dtype}, indent=2))
+        return
+
+    if a.cmd == "chat":
+        _run_chat_client(
+            serve_url=a.serve_url,
+            system=a.system,
+            max_tokens=a.max_tokens,
+            temperature=a.temperature,
+            top_p=a.top_p,
+            top_k=a.top_k,
+            min_p=a.min_p,
+            stream=not a.no_stream,
+            once_prompt=a.prompt,
+        )
+        return
+
+    if a.cmd == "run":
+        resolved = resolve_package_spec(
+            a.spec,
+            cache_dir=a.cache_dir,
+            quant=a.quant,
+            dtype=a.dtype,
+            max_batch_size=a.max_batch,
+            build_corpus=a.build_corpus,
+        )
+        sys.stderr.write(
+            f"[amber] resolved {resolved['kind']} -> {resolved['package_dir']} (serve-first={not a.prepare})\n"
+        )
+        sys.stderr.flush()
+        daemon = AmberDaemon(
+            host=a.host,
+            control_port=a.control_port,
+            serve_port=a.port,
+            state_dir=a.state_dir,
+            token=a.token,
+            initial_package=resolved["package_dir"],
+            prepare_baseline=bool(a.prepare),
+            drift_threshold=a.drift_threshold,
+            min_samples_for_drift=a.min_drift_samples,
+            require_base_hash=a.require_base,
+            redact_heldout=a.redact_heldout,
+            max_batch_size=a.max_batch,
+            prefix_cache_size=a.prefix_cache_size,
+        )
+        daemon.serve_forever()
+        return
+
     if a.cmd == "serve":
+        pkg = a.package
+        if pkg is None and a.spec is not None:
+            resolved = resolve_package_spec(
+                a.spec,
+                quant=a.quant,
+                dtype=a.dtype,
+                max_batch_size=a.max_batch or 4,
+            )
+            pkg = Path(resolved["package_dir"])
         daemon = AmberDaemon(
             host=a.host,
             control_port=a.port,
             serve_port=a.serve_port,
             state_dir=a.state_dir,
             token=a.token,
-            initial_package=a.package,
+            initial_package=pkg,
+            prepare_baseline=not a.serve_first,
             drift_threshold=a.drift_threshold,
             min_samples_for_drift=a.min_drift_samples,
             require_base_hash=a.require_base,
             redact_heldout=a.redact_heldout,
+            max_batch_size=a.max_batch,
+            prefix_cache_size=a.prefix_cache_size,
         )
         daemon.serve_forever()
         return
@@ -486,13 +752,17 @@ def main(argv=None) -> None:
         out: Any = c.info()
     elif a.cmd == "status":
         out = c.status()
+    elif a.cmd == "prepare":
+        out = c.prepare()
     elif a.cmd == "telemetry":
         out = c.telemetry(window=a.window)
     elif a.cmd == "deploy":
         if a.remote_path:
-            out = c.deploy(package_dir=str(a.package_dir), regime=a.regime)
+            out = c.deploy(package_dir=str(a.package_dir), regime=a.regime, prepare_baseline=not a.serve_first)
         else:
-            out = c.deploy(files=_read_deploy_bundle(a.package_dir), regime=a.regime)
+            out = c.deploy(
+                files=_read_deploy_bundle(a.package_dir), regime=a.regime, prepare_baseline=not a.serve_first
+            )
     elif a.cmd == "target":
         if a.workload is not None:
             blob = json.loads(a.workload.read_text())

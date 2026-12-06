@@ -18,14 +18,15 @@ pip install amberlib
 ## 1. Inspect the GPU & Live State
 
 ```bash
-amber info        # GPU model, VRAM, PyTorch/Triton versions, active deployment, drift summary
-amber status      # baseline/incumbent latency, active target weights, committed stack, tolerance budget
+amber info        # GPU model, VRAM, PyTorch/Triton versions, active deployment, prefix_cache, drift summary
+amber status      # baseline_prepared, baseline/incumbent latency, active target weights, committed stack
 amber telemetry   # live serving histogram (CTXxBATCH), TTFT/TPOT p50/p95, drift_score, needs_optimization
+amber prepare     # if booted in serve-first mode (`amber run` / `amberd --serve-first`), run S0 baseline prep
 ```
 
-## 2. Print & Deploy Any Model (`amber deploy`)
+## 2. Print & Deploy Any Model (`amber run`, `amber init`, `amber deploy`)
 
-Create a 4-file folder for the target `(checkpoint, GPU)` and deploy it with `amber deploy <dir>`:
+You can scaffold an editable 4-file starter from any HuggingFace model with `amber init <model> -o <dir> --build-corpus` (or use `amberlib.quant` helpers `pack_w4a16`, `w4a16_linear`, `quantize_module_linears`, `load_or_pack_cache`, `read_gguf_info` in `loader.py` for 12–24 GB GPUs), or create a 4-file folder directly and deploy it with `amber deploy <dir>`:
 
 ```text
 my_model/

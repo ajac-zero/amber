@@ -587,12 +587,30 @@ class PrintedEngineWorkload:
             check_state_sensitivity=bool(self.manifest.get("require_state_sensitivity", True)),
         )
 
+    def setup_serving(self) -> None:
+        """Fast serve-first initialization: load weights and mount runner without running benchmark/corpus prep."""
+        if self.weights is None:
+            self.weights = self._load_weights_cached()
+        if self.runner is None and self.engine is None:
+            self._mount_runner()
+
     def setup(self) -> None:
         self._load_prompts()
         self._load_external_reference()
         self._load_corpus_splits()
-        self.weights = self._load_weights_cached()
-        self._mount_runner()
+        if self.weights is None:
+            self.weights = self._load_weights_cached()
+        if self.runner is None and self.engine is None:
+            self._mount_runner()
+
+    def supports_streaming_scheduler(self) -> bool:
+        """True when the mounted runner exposes new_state() + forward() for continuous batching & streaming."""
+        return (
+            self.runner is not None
+            and self.engine is None
+            and callable(getattr(self.runner, "new_state", None))
+            and callable(getattr(self.runner, "forward", None))
+        )
 
     def _release_active_weights(self) -> None:
         """Drop runner, engine, and cached VRAM weight references before a Tier-B reload or recovery."""
@@ -814,8 +832,13 @@ class PrintedEngineWorkload:
                     pass
         return eos_ids
 
-    def format_chat(self, messages: list[dict[str, Any]]) -> str | list[int]:
-        """Format OpenAI-style chat messages using the model's tokenizer chat template when available."""
+    def format_chat(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> str | list[int]:
+        """Format OpenAI-style chat messages (and optional tools) using the model's tokenizer chat template."""
         tok = self._get_tokenizer()
         if tok is not None and hasattr(tok, "apply_chat_template"):
             if not getattr(tok, "chat_template", None):
@@ -823,15 +846,28 @@ class PrintedEngineWorkload:
                 if discovered:
                     tok.chat_template = discovered
             if getattr(tok, "chat_template", None):
+                kwargs: dict[str, Any] = {"tokenize": False, "add_generation_prompt": True}
+                if tools:
+                    try:
+                        rendered = tok.apply_chat_template(messages, tools=tools, **kwargs)
+                        if isinstance(rendered, str):
+                            return rendered
+                        if isinstance(rendered, list):
+                            return [int(x) for x in rendered]
+                    except Exception:
+                        pass
                 try:
-                    rendered = tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+                    rendered = tok.apply_chat_template(messages, **kwargs)
                     if isinstance(rendered, str):
                         return rendered
                     if isinstance(rendered, list):
                         return [int(x) for x in rendered]
                 except Exception:
                     pass
-        return "\n".join(f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages) + "\nassistant:"
+        parts = [f"{m.get('role', 'user')}: {m.get('content', '')}" for m in messages]
+        if tools:
+            parts.insert(0, f"tools: {json.dumps(tools)}")
+        return "\n".join(parts) + "\nassistant:"
 
     def serve_generate(
         self,

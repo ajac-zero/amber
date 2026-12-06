@@ -1,6 +1,6 @@
 [project]
 name = "amberlib"
-version = "0.1.3"
+version = "0.2.0"
 description = "Model-agnostic GPU daemon (amberd) and continual compiler CLI (amber) for coding agents optimizing custom LLM inference engines"
 readme = "README.md"
 license = "MIT"

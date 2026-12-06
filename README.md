@@ -38,13 +38,13 @@ flowchart LR
 
     subgraph Serving["amberd Serving (:8000)"]
         direction LR
-        API["OpenAI API<br/>/v1/completions<br/>/v1/chat/completions"] --> Tele["Telemetry<br/>traffic drift"]
+        API["OpenAI API + SSE<br/>prefix cache · batching<br/>samplers · tools · CORS"] --> Tele["Telemetry<br/>traffic drift"]
     end
 
     Agents -->|"amber CLI"| Reload
     Board -.->|"promote"| API
     Tele -.->|"retarget"| Control
-    Clients -->|"HTTP"| API
+    Clients -->|"HTTP / SSE"| API
 ```
 
 ## Quickstart
@@ -59,6 +59,27 @@ pip install amberlib
 # and Python headers on minimal Linux images, e.g. `apt install gcc python3-dev`)
 pip install "amberlib[torch]"
 ```
+
+### Option A: Serve any model immediately (`amber run` + `amber chat`)
+
+Boot an OpenAI-compatible server on `:8000` in serve-first mode (SSE streaming, multi-turn KV prefix cache, continuous batching, `top_p`/`top_k`/`min_p`/`repetition_penalty`/`stop`/`seed`, CORS, and `tools`) — then point a coding agent at `:8765` whenever you want it to optimize the engine for your GPU:
+
+```bash
+# 1. Run a HuggingFace model directly (or pass --quant w4a16 / w8a16 for 12–24 GB GPUs)
+amber run google/gemma-4-E4B-it
+
+# Or run a local / community-emitted 15 KB Amber engine directly:
+amber run ./my_emitted_engine
+amber run github:owner/repo/engines/my_model
+
+# 2. Chat from the terminal (or connect Open WebUI / Cline / OpenCode to http://127.0.0.1:8000/v1)
+amber chat
+
+# 3. Optional: scaffold an editable 4-file package + auto multi-domain corpus for optimization
+amber init google/gemma-4-E4B-it -o ./gemma4_pkg --build-corpus
+```
+
+### Option B: 60-second compiler loop (`examples/tiny_lm`)
 
 Start the daemon (listens on `:8765` control / `:8000` serving by default):
 
