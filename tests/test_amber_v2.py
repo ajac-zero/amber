@@ -974,6 +974,242 @@ def load_weights(*, checkpoint, cache_dir, device="cuda", manifest=None):
             proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
             self.assertIn("NO_SHADOW_OK", proc.stdout)
 
+    def test_v020_serve_first_sse_streaming_prefix_cache_cors_and_reasoning(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        from amberlib.cli import build_daemon_parser, build_parser
+
+        # Verify CLI parsers for new v0.2.0 commands
+        p = build_parser()
+        a_run = p.parse_args(["run", "google/gemma-4-E4B-it", "--quant", "w4a16", "--port", "8080", "--max-batch", "8"])
+        self.assertEqual(a_run.cmd, "run")
+        self.assertEqual(a_run.quant, "w4a16")
+        self.assertEqual(a_run.port, 8080)
+        self.assertEqual(a_run.max_batch, 8)
+        a_init = p.parse_args(["init", "org/model", "-o", "/tmp/pkg", "--build-corpus"])
+        self.assertEqual(a_init.cmd, "init")
+        self.assertTrue(a_init.build_corpus)
+        a_chat = p.parse_args(["chat", "--prompt", "hi", "--temperature", "0.5", "--no-stream"])
+        self.assertEqual(a_chat.cmd, "chat")
+        self.assertTrue(a_chat.no_stream)
+        self.assertEqual(p.parse_args(["prepare"]).cmd, "prepare")
+        ad = build_daemon_parser().parse_args(["--serve-first", "--max-batch", "6", "--prefix-cache-size", "8"])
+        self.assertTrue(ad.serve_first)
+        self.assertEqual(ad.max_batch, 6)
+        self.assertEqual(ad.prefix_cache_size, 8)
+
+        # Build a tiny streaming-capable PrintedPackage (exposes new_state() + forward())
+        stream_files = {
+            "manifest.json": json.dumps(
+                {
+                    "name": "stream_toy",
+                    "schema_version": 2,
+                    "keys": [[16, 1]],
+                    "regimes": {"uniform": {"16x1": 1.0}},
+                    "verify_steps": 2,
+                    "timed_tokens": 2,
+                    "max_batch_size": 4,
+                    "architecture": {"vocab_size": 16, "eos_token_id": 15},
+                }
+            ),
+            "loader.py": "def load_weights(*, checkpoint, cache_dir, device='cpu', manifest=None): return {'ok': True}\n",
+            "kernels.py": "STEP_OFFSET = 1\n",
+            "model.py": """
+import time
+
+class _State:
+    def __init__(self):
+        self.tokens = []
+        self.prefill_lens = []
+
+class _Runner:
+    def __init__(self, weights, kernels, manifest):
+        self.weights = weights
+        self.kernels = kernels
+        self.manifest = manifest
+        self.device = "cpu"
+        self.max_batch_seen = 0
+
+    def rebind(self, *, kernels, manifest):
+        self.kernels = kernels
+        self.manifest = manifest
+
+    def new_state(self):
+        return _State()
+
+    def forward(self, ids, states, logits_for="last"):
+        # ids may be list[list[int]] or torch.Tensor
+        rows = ids.tolist() if hasattr(ids, "tolist") else ids
+        bsz = len(rows)
+        if bsz > self.max_batch_seen:
+            self.max_batch_seen = bsz
+        # Tiny deterministic logits [B, 16]: cycle tokens 2 -> 3 -> 4 -> 5 -> 15 (EOS)
+        out = []
+        for i, row in enumerate(rows):
+            states[i].tokens.extend(row)
+            n = len(states[i].tokens)
+            # Small sleep during decode so concurrent HTTP threads overlap into a real batch
+            if len(row) == 1:
+                time.sleep(0.01)
+            nxt = 15 if n >= 12 else ((n % 4) + 2)
+            vec = [-5.0] * 16
+            vec[nxt] = 10.0
+            out.append(vec)
+        return out
+
+    def teacher_forced(self, prompts, steps, ref):
+        import torch
+        b = len(prompts)
+        args = [[0 for _ in range(b)] for _ in range(steps)]
+        vals = [[[10.0, 8.0, 6.0, 4.0, 2.0] for _ in range(b)] for _ in range(steps)]
+        ids = [[[0, 1, 2, 3, 4] for _ in range(b)] for _ in range(steps)]
+        return [torch.FakeTensor(args, is_float=False), torch.FakeTensor(vals, is_float=True), torch.FakeTensor(ids, is_float=False)]
+
+    def make_timed(self, prompts, decode_steps):
+        def fn():
+            time.sleep(0.001)
+        fn.reset = lambda _n=0: None
+        return fn
+
+def build_runner(*, weights, kernels, manifest):
+    return _Runner(weights, kernels, manifest)
+
+def rebind_runner(runner, *, weights, kernels, manifest):
+    runner.rebind(kernels=kernels, manifest=manifest)
+""",
+        }
+
+        class _MapTok:
+            chat_template = "mock"
+            eos_token_id = 15
+
+            def __init__(self):
+                self._vocab = {2: "A", 3: "B", 4: "END", 5: "Z", 15: ""}
+
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True, tools=None):
+                prefix = "TOOLS|" if tools else ""
+                return prefix + "|".join(f"{m['role']}:{m['content']}" for m in messages) + "|assistant:"
+
+            def encode(self, text):
+                return [(ord(c) % 10) + 1 for c in text][:8] or [1]
+
+            def decode(self, ids, skip_special_tokens=True):
+                return "".join(self._vocab.get(int(i), "?") for i in ids)
+
+        fake_torch = _make_fake_torch()
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.dict(sys.modules, {"torch": fake_torch}),
+            mock.patch("amberlib.engine.DRIFT_LIMIT_PCT", 25.0),
+        ):
+            daemon = AmberDaemon(
+                host="127.0.0.1",
+                control_port=0,
+                serve_port=0,
+                state_dir=Path(td) / "state",
+                max_batch_size=4,
+                prefix_cache_size=4,
+            )
+            daemon.start_background()
+            try:
+                ctrl = DaemonClient(f"http://127.0.0.1:{daemon.control_port}")
+                dep = ctrl.deploy(files=stream_files, prepare_baseline=False)
+                self.assertFalse(dep["baseline_prepared"])
+                self.assertIsNone(dep["baseline"])
+                assert daemon.state.workload is not None
+                daemon.state.workload._tokenizer = _MapTok()
+
+                serve_base = f"http://127.0.0.1:{daemon.serve_port}"
+
+                # 1. CORS OPTIONS preflight
+                opt_req = urllib.request.Request(f"{serve_base}/v1/chat/completions", method="OPTIONS")
+                with urllib.request.urlopen(opt_req, timeout=10) as resp:
+                    self.assertEqual(resp.status, 204)
+                    self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "*")
+
+                # 2. SSE streaming with include_usage=True and stop sequence "END"
+                sse_payload = {
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "max_tokens": 10,
+                    "temperature": 0.0,
+                    "stop": ["END"],
+                    "stream": True,
+                    "stream_options": {"include_usage": True},
+                }
+                req = urllib.request.Request(
+                    f"{serve_base}/v1/chat/completions",
+                    data=json.dumps(sse_payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                events = []
+                saw_done = False
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    self.assertIn("text/event-stream", resp.headers.get("Content-Type", ""))
+                    for raw in resp:
+                        line = raw.decode("utf-8").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        val = line[5:].strip()
+                        if val == "[DONE]":
+                            saw_done = True
+                            break
+                        events.append(json.loads(val))
+                self.assertTrue(saw_done)
+                streamed_text = "".join(
+                    (ev["choices"][0]["delta"].get("content") or "") for ev in events if ev.get("choices")
+                )
+                self.assertNotIn("END", streamed_text)
+                self.assertTrue(any(ev.get("usage") for ev in events))
+                fin = [
+                    ev["choices"][0]["finish_reason"]
+                    for ev in events
+                    if ev.get("choices") and ev["choices"][0]["finish_reason"]
+                ]
+                self.assertEqual(fin[-1], "stop")
+
+                # 3. Multi-turn prefix cache hit via /v1/completions (turn 2 extends turn 1 prompt)
+                def post_json(path: str, payload: dict):
+                    r = urllib.request.Request(
+                        f"{serve_base}{path}",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(r, timeout=15) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                r1 = post_json("/v1/completions", {"prompt": [1, 2, 3], "max_tokens": 2, "temperature": 0.0})
+                self.assertEqual(r1["amber_metrics"]["cached_tokens"], 0)
+                r2 = post_json(
+                    "/v1/completions",
+                    {"prompt": [1, 2, 3, 5, 6, 7], "max_tokens": 2, "temperature": 0.0},
+                )
+                self.assertGreater(r2["amber_metrics"]["cached_tokens"], 0)
+
+                # 4. Concurrent HTTP requests execute concurrently through ContinuousBatchScheduler
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    futs = [
+                        pool.submit(
+                            post_json,
+                            "/v1/completions",
+                            {"prompt": [1, 2, 3 + i], "max_tokens": 3, "temperature": 0.0},
+                        )
+                        for i in range(3)
+                    ]
+                    outs = [f.result() for f in futs]
+                self.assertEqual(len(outs), 3)
+                for o in outs:
+                    self.assertGreaterEqual(o["usage"]["completion_tokens"], 1)
+
+                # 5. On-demand `prepare()` transitions serve-first daemon to baseline_prepared=True
+                prep = ctrl.prepare()
+                self.assertTrue(prep["baseline_prepared"])
+                self.assertFalse(prep["already_prepared"])
+                self.assertTrue(ctrl.status()["baseline_prepared"])
+            finally:
+                daemon.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

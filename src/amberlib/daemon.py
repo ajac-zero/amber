@@ -36,8 +36,23 @@ from typing import Any
 from . import __version__
 from .engine import Engine
 from .printed import REQUIRED_FILES, PrintedEngineWorkload
+from .serving import ContinuousBatchScheduler, PrefixCache, SamplingParams, TokenDelta
 from .telemetry import TelemetryCollector
 from .worker import JsonBoard
+
+
+def _split_reasoning(text: str) -> tuple[str | None, str]:
+    """Split complete `<think>...</think>` or `<|thought|>...<|thought|>` blocks into (reasoning, content)."""
+    stripped = text.lstrip()
+    for open_tag, close_tag in (("<think>", "</think>"), ("<|thought|>", "<|thought|>")):
+        if stripped.startswith(open_tag):
+            rest = stripped[len(open_tag) :]
+            end = rest.find(close_tag)
+            if end != -1:
+                reasoning = rest[:end].strip()
+                content = rest[end + len(close_tag) :].lstrip("\n")
+                return reasoning, content
+    return None, text
 
 
 def _redacted_gate_categories(hv_gate: dict[str, Any]) -> list[str]:
@@ -98,6 +113,8 @@ class AmberDaemonState:
         min_samples_for_drift: int = 5,
         require_base_hash: bool = True,
         redact_heldout: bool = True,
+        max_batch_size: int | None = None,
+        prefix_cache_size: int = 4,
     ):
         self.state_dir = Path(state_dir or (Path.home() / ".amber" / "state")).expanduser().resolve()
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -105,6 +122,9 @@ class AmberDaemonState:
         self.serve_url = serve_url
         self.require_base_hash = bool(require_base_hash)
         self.redact_heldout = bool(redact_heldout)
+        self.max_batch_size_override = int(max_batch_size) if max_batch_size is not None else None
+        self.prefix_cache = PrefixCache(max_entries=max(0, int(prefix_cache_size)))
+        self.scheduler: ContinuousBatchScheduler | None = None
         self.lock = threading.RLock()
         self.telemetry = TelemetryCollector(
             drift_threshold=drift_threshold,
@@ -114,6 +134,7 @@ class AmberDaemonState:
         self.workload: PrintedEngineWorkload | None = None
         self.eng: Engine | None = None
         self.prep: dict[str, Any] | None = None
+        self.baseline_prepared: bool = False
         self.original_deployment: dict[str, Any] | None = (
             None  # immutable S0 baseline; never overwritten by promote/restart/rollback!
         )
@@ -126,6 +147,61 @@ class AmberDaemonState:
         self._inflight = 0
         self._inflight_lock = threading.Lock()
         self._bench_history: list[dict[str, Any]] = []
+
+    def _stop_scheduler(self) -> None:
+        if self.scheduler is not None:
+            try:
+                self.scheduler.close()
+            except Exception:
+                pass
+            self.scheduler = None
+        self.prefix_cache.clear()
+
+    def _start_scheduler(self, w: PrintedEngineWorkload) -> None:
+        self._stop_scheduler()
+        if not w.supports_streaming_scheduler():
+            return
+        max_bs = self.max_batch_size_override or int(w.manifest.get("max_batch_size", 4) or 4)
+
+        def _runner_provider():
+            self._ensure_mode("promoted")
+            return self.workload.runner if self.workload is not None else None
+
+        self.scheduler = ContinuousBatchScheduler(
+            runner_provider=_runner_provider,
+            decode_fn=w.decode,
+            max_batch_size=max(1, max_bs),
+            prefix_cache=self.prefix_cache,
+            lock=self.lock,
+        )
+
+    def ensure_prepared(self) -> dict[str, Any]:
+        """Run S0 baseline timing and corpus-NLL baseline once when booted in serve-first mode."""
+        with self.lock:
+            eng, _ = self._require_deployed()
+            if self.baseline_prepared and self.prep is not None:
+                return {"baseline_prepared": True, "already_prepared": True, "baseline": self.prep}
+            if self.scheduler is not None:
+                self.scheduler.pause()
+            self.prefix_cache.clear()
+            self._reloading = True
+            try:
+                prep = eng.prepare()
+                self.prep = prep
+                self.baseline_prepared = True
+                init_target = eng.active_target_weights()
+                if self.active_deployment is not None:
+                    self.active_deployment["target_weights"] = init_target
+                if self.original_deployment is not None:
+                    self.original_deployment["target_weights"] = init_target
+                (self.state_dir / "frozen_baseline.json").write_text(
+                    json.dumps({"original_deployment": self.original_deployment, "baseline": prep}, indent=2) + "\n"
+                )
+                return {"baseline_prepared": True, "already_prepared": False, "baseline": prep}
+            finally:
+                self._reloading = False
+                if self.scheduler is not None:
+                    self.scheduler.resume()
 
     def _require_deployed(self) -> tuple[Engine, PrintedEngineWorkload]:
         if self.eng is None or self.workload is None:
@@ -155,9 +231,12 @@ class AmberDaemonState:
                 "serve_url": self.serve_url,
                 "environment": _env_info(),
                 "deployed": self.active_deployment,
+                "baseline_prepared": self.baseline_prepared,
                 "promoted_revisions": len(self.promoted_history),
                 "incumbent_ms": self.eng.incumbent_ms if self.eng else None,
                 "committed_patches": list(self.eng.committed_names) if self.eng else [],
+                "prefix_cache": self.prefix_cache.stats(),
+                "streaming_scheduler": self.scheduler is not None,
                 "telemetry_summary": {
                     "recent_requests": tel["recent_requests"],
                     "drift_score": tel["drift_score"],
@@ -173,10 +252,12 @@ class AmberDaemonState:
         with self.lock:
             if self.eng is None or self.workload is None:
                 return {"deployed": None, "state": "idle_no_deployment", "environment": _env_info()}
-            self._ensure_mode("staging")
+            if self.baseline_prepared:
+                self._ensure_mode("staging")
             return {
                 "state": "ready",
                 "deployed": self.active_deployment,
+                "baseline_prepared": self.baseline_prepared,
                 "original_baseline_revision": self.original_deployment["revision"]
                 if self.original_deployment
                 else None,
@@ -189,6 +270,8 @@ class AmberDaemonState:
                 "promoted_patches": [e["name"] for e in self.promoted_stack],
                 "unpromoted_staging_changes": self.staging_stack != self.promoted_stack,
                 "tolerance_budget": self.eng.inc_budget,
+                "prefix_cache": self.prefix_cache.stats(),
+                "streaming_scheduler": self.scheduler is not None,
                 "board_entries": len(self.board.get("entries", [])),
                 "notes_count": len(self.board.get("notes", [])),
                 "promoted_revisions": [h["revision"] for h in self.promoted_history],
@@ -273,6 +356,7 @@ class AmberDaemonState:
         files: dict[str, str] | None = None,
         package_dir: str | None = None,
         regime: str | None = None,
+        prepare_baseline: bool = True,
     ) -> dict[str, Any]:
         """Deploy an agent-printed model package onto this GPU daemon and activate serving."""
         with self.lock:
@@ -311,6 +395,7 @@ class AmberDaemonState:
                 raise ValueError("deploy requires either `files` or `package_dir`")
 
             self._reloading = True
+            self._stop_scheduler()
             try:
                 if self.eng is not None:
                     try:
@@ -327,7 +412,13 @@ class AmberDaemonState:
                     / json.loads((deploy_dir / "manifest.json").read_text()).get("name", "model"),
                 )
                 eng = Engine(w, regime=regime)
-                prep = eng.prepare()
+                if prepare_baseline:
+                    prep: dict[str, Any] | None = eng.prepare()
+                    self.baseline_prepared = True
+                else:
+                    w.setup_serving()
+                    prep = None
+                    self.baseline_prepared = False
                 self.workload = w
                 self.eng = eng
                 self.prep = prep
@@ -353,12 +444,15 @@ class AmberDaemonState:
                 self._gpu_mode = "promoted"
                 self.promoted_history = [dict(meta)]
                 self.board["stack"] = []
-                (self.state_dir / "frozen_baseline.json").write_text(
-                    json.dumps({"original_deployment": self.original_deployment, "baseline": prep}, indent=2) + "\n"
-                )
+                if prep is not None:
+                    (self.state_dir / "frozen_baseline.json").write_text(
+                        json.dumps({"original_deployment": self.original_deployment, "baseline": prep}, indent=2) + "\n"
+                    )
+                self._start_scheduler(w)
                 return {
                     "deployed": self.active_deployment,
                     "baseline": prep,
+                    "baseline_prepared": self.baseline_prepared,
                     "active_target_weights": init_target,
                 }
             finally:
@@ -374,6 +468,7 @@ class AmberDaemonState:
     ) -> dict[str, Any]:
         """Update the optimization target from live telemetry, a named regime, or explicit batch weights."""
         with self.lock:
+            self.ensure_prepared()
             eng, _ = self._require_deployed()
             if from_telemetry:
                 snap = self.telemetry.snapshot()
@@ -402,6 +497,7 @@ class AmberDaemonState:
         with self.lock:
             eng, w = self._require_deployed()
             self._ensure_mode("staging")
+            self.prefix_cache.clear()
             rev_id = f"rev_{int(time.time())}_{uuid.uuid4().hex[:6]}"
             promo_dir = self.state_dir / "deployments" / rev_id
             emitted = eng.emit(promo_dir)
@@ -424,6 +520,7 @@ class AmberDaemonState:
             }
             self.active_deployment = dict(meta)
             self.promoted_history.append({**meta, "stack": list(self.promoted_stack)})
+            self._start_scheduler(w)
             return {
                 "promoted": meta,
                 "emitted": emitted,
@@ -433,9 +530,10 @@ class AmberDaemonState:
     def rollback(self) -> dict[str, Any]:
         """Atomically roll live :8000 serving back to the previous promoted revision while keeping S0 baseline immutable."""
         with self.lock:
-            eng, _ = self._require_deployed()
+            eng, w = self._require_deployed()
             if len(self.promoted_history) < 2:
                 raise RuntimeError("no previous promoted revision to roll back to")
+            self.prefix_cache.clear()
             self.promoted_history.pop()
             prev = self.promoted_history[-1]
             self.promoted_stack = list(prev.get("stack", []))
@@ -447,6 +545,7 @@ class AmberDaemonState:
                 eng.set_target(prev["target_weights"], name=prev.get("target_name", "rolled_back"))
                 self.telemetry.mark_promoted(prev["target_weights"], name=prev.get("target_name", "rolled_back"))
             self.active_deployment = {k: v for k, v in prev.items() if k != "stack"}
+            self._start_scheduler(w)
             return {"rolled_back_to": prev["revision"], "active": self.active_deployment}
 
     def restart(self) -> dict[str, Any]:
@@ -459,12 +558,14 @@ class AmberDaemonState:
             if self.active_deployment is None:
                 return {"restarted": True, "deployed": None}
             self._reloading = True
+            self._stop_scheduler()
             try:
                 base_dep = self.original_deployment or self.active_deployment
                 base_dir = base_dep["deploy_dir"]
                 saved_stack = list(self.staging_stack or self.board.get("stack", []))
                 saved_target = self.eng.active_target_weights() if self.eng is not None else None
                 saved_target_name = (self.eng.regime or "uniform") if self.eng is not None else "uniform"
+                was_prepared = self.baseline_prepared
                 if self.eng is not None:
                     try:
                         self.eng.close()
@@ -489,7 +590,13 @@ class AmberDaemonState:
                     repack_cache_dir=self.state_dir / "repack_cache" / base_dep.get("name", "model"),
                 )
                 eng = Engine(w)
-                prep = eng.prepare()
+                if was_prepared or saved_stack:
+                    prep: dict[str, Any] | None = eng.prepare()
+                    self.baseline_prepared = True
+                else:
+                    w.setup_serving()
+                    prep = None
+                    self.baseline_prepared = False
                 if saved_stack:
                     try:
                         eng.rebuild(saved_stack)
@@ -498,12 +605,13 @@ class AmberDaemonState:
                     except Exception:
                         self.staging_stack = []
                         self.board["stack"] = []
-                if saved_target and saved_target_name != "uniform":
+                if saved_target and saved_target_name != "uniform" and self.baseline_prepared:
                     eng.set_target(saved_target, name=saved_target_name)
                 self.workload = w
                 self.eng = eng
                 self.prep = prep
                 self._gpu_mode = "staging" if self.staging_stack != self.promoted_stack else "promoted"
+                self._start_scheduler(w)
                 return {
                     "restarted": True,
                     "restart_seconds": round(time.monotonic() - t0, 2),
@@ -518,6 +626,7 @@ class AmberDaemonState:
     # ------------------------------------------------------------------ optimization RPCs
     def profile(self, key: str | None = None, top: int = 10) -> list[dict[str, Any]]:
         with self.lock:
+            self.ensure_prepared()
             eng, _ = self._require_deployed()
             self._ensure_mode("staging")
             k = tuple(int(x) for x in key.split("x")) if key else None
@@ -525,8 +634,10 @@ class AmberDaemonState:
 
     def revert(self, name: str) -> dict[str, Any]:
         with self.lock:
+            self.ensure_prepared()
             eng, _ = self._require_deployed()
             self._ensure_mode("staging")
+            self.prefix_cache.clear()
             out = eng.revert(name)
             self.staging_stack = eng.snapshot()
             self.board["stack"] = list(self.staging_stack)
@@ -534,8 +645,10 @@ class AmberDaemonState:
 
     def reset_board(self) -> dict[str, Any]:
         with self.lock:
+            self.ensure_prepared()
             eng, _ = self._require_deployed()
             self._ensure_mode("staging")
+            self.prefix_cache.clear()
             self.board["entries"] = []
             self.board["stack"] = []
             self.staging_stack = []
@@ -556,8 +669,10 @@ class AmberDaemonState:
         base_hash: str | None = None,
     ) -> dict[str, Any]:
         with self.lock:
+            self.ensure_prepared()
             eng, _ = self._require_deployed()
             self._ensure_mode("staging")
+            self.prefix_cache.clear()
             cur_hash = self.source_hash()
             if (self.require_base_hash and not base_hash) or (base_hash and cur_hash and base_hash != cur_hash):
                 return {
@@ -737,13 +852,15 @@ class AmberDaemonState:
         return rec
 
     # ------------------------------------------------------------------ Serving Plane execution
-    def serve_chat_completion(
+    def serve_stream(
         self,
-        messages: list[dict[str, Any]],
+        prompt: str | list[int],
         *,
+        params: SamplingParams | None = None,
         max_tokens: int = 64,
         temperature: float = 0.0,
-    ) -> dict[str, Any]:
+    ):
+        """Stream `TokenDelta`s for a prompt via ContinuousBatchScheduler (or single-chunk fallback)."""
         with self._inflight_lock:
             self._inflight += 1
             conc = self._inflight
@@ -751,8 +868,52 @@ class AmberDaemonState:
             with self.lock:
                 _, w = self._require_deployed()
                 self._ensure_mode("promoted")
-                prompt = w.format_chat(messages)
-                out = w.serve_generate(prompt, max_tokens=max_tokens, temperature=temperature)
+                eos_ids = w._eos_token_ids()
+                if params is None:
+                    sp = SamplingParams(max_tokens=max_tokens, temperature=temperature, eos_ids=frozenset(eos_ids))
+                elif not params.eos_ids and eos_ids:
+                    sp = SamplingParams(
+                        max_tokens=params.max_tokens,
+                        temperature=params.temperature,
+                        top_p=params.top_p,
+                        top_k=params.top_k,
+                        min_p=params.min_p,
+                        repetition_penalty=params.repetition_penalty,
+                        stop=params.stop,
+                        seed=params.seed,
+                        eos_ids=frozenset(eos_ids),
+                    )
+                else:
+                    sp = params
+                sched = self.scheduler
+                prompt_ids = w.tokenize(prompt)
+
+            if sched is not None:
+                last_delta: TokenDelta | None = None
+                gen = sched.submit(prompt_ids, sp)
+                try:
+                    for delta in gen:
+                        last_delta = delta
+                        yield delta
+                finally:
+                    gen.close()
+                if last_delta is not None:
+                    ttft = float(last_delta.ttft_ms or 0.0)
+                    tpot = float(last_delta.tpot_ms if last_delta.tpot_ms is not None else ttft)
+                    self.telemetry.record(
+                        prompt_tokens=int(last_delta.prompt_tokens or len(prompt_ids)),
+                        output_tokens=int(last_delta.output_tokens),
+                        concurrency=conc,
+                        ttft_ms=ttft,
+                        tpot_ms=tpot,
+                    )
+                return
+
+            # Fallback path for custom runners exposing only generate() (no new_state/forward)
+            with self.lock:
+                _, w = self._require_deployed()
+                self._ensure_mode("promoted")
+                out = w.serve_generate(prompt, max_tokens=sp.max_tokens, temperature=sp.temperature)
             self.telemetry.record(
                 prompt_tokens=int(out["prompt_tokens"]),
                 output_tokens=int(out["output_tokens"]),
@@ -760,10 +921,87 @@ class AmberDaemonState:
                 ttft_ms=float(out["ttft_ms"]),
                 tpot_ms=float(out["tpot_ms"]),
             )
-            return out
+            yield TokenDelta(
+                token_id=None,
+                text=str(out["text"]),
+                finish_reason=str(out.get("finish_reason", "length")),
+                prompt_tokens=int(out["prompt_tokens"]),
+                cached_tokens=0,
+                output_tokens=int(out["output_tokens"]),
+                ttft_ms=float(out["ttft_ms"]),
+                tpot_ms=float(out["tpot_ms"]),
+            )
         finally:
             with self._inflight_lock:
                 self._inflight -= 1
+
+    def serve_chat_stream(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        params: SamplingParams | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        max_tokens: int = 64,
+        temperature: float = 0.0,
+    ):
+        with self.lock:
+            _, w = self._require_deployed()
+            prompt = w.format_chat(messages, tools=tools)
+        yield from self.serve_stream(prompt, params=params, max_tokens=max_tokens, temperature=temperature)
+
+    def _collect_stream(self, stream) -> dict[str, Any]:
+        pieces: list[str] = []
+        tok_ids: list[int] = []
+        last: TokenDelta | None = None
+        for d in stream:
+            if d.text:
+                pieces.append(d.text)
+            if d.token_id is not None:
+                tok_ids.append(d.token_id)
+            last = d
+        text = "".join(pieces)
+        if last is None:
+            return {
+                "token_ids": [],
+                "text": "",
+                "finish_reason": "stop",
+                "prompt_tokens": 0,
+                "cached_tokens": 0,
+                "output_tokens": 0,
+                "ttft_ms": 0.0,
+                "tpot_ms": 0.0,
+            }
+        ttft = round(float(last.ttft_ms or 0.0), 3)
+        tpot = round(float(last.tpot_ms if last.tpot_ms is not None else ttft), 3)
+        return {
+            "token_ids": tok_ids,
+            "text": text,
+            "finish_reason": last.finish_reason or "length",
+            "prompt_tokens": int(last.prompt_tokens),
+            "cached_tokens": int(last.cached_tokens),
+            "output_tokens": int(last.output_tokens),
+            "ttft_ms": ttft,
+            "tpot_ms": tpot,
+        }
+
+    def serve_chat_completion(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        max_tokens: int = 64,
+        temperature: float = 0.0,
+        params: SamplingParams | None = None,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        return self._collect_stream(
+            self.serve_chat_stream(
+                messages,
+                params=params,
+                tools=tools,
+                max_tokens=max_tokens,
+                temperature=temperature,
+            )
+        )
 
     def serve_completion(
         self,
@@ -771,36 +1009,41 @@ class AmberDaemonState:
         *,
         max_tokens: int = 64,
         temperature: float = 0.0,
+        params: SamplingParams | None = None,
     ) -> dict[str, Any]:
-        with self._inflight_lock:
-            self._inflight += 1
-            conc = self._inflight
-        try:
-            with self.lock:
-                _, w = self._require_deployed()
-                self._ensure_mode("promoted")
-                out = w.serve_generate(prompt, max_tokens=max_tokens, temperature=temperature)
-            self.telemetry.record(
-                prompt_tokens=int(out["prompt_tokens"]),
-                output_tokens=int(out["output_tokens"]),
-                concurrency=conc,
-                ttft_ms=float(out["ttft_ms"]),
-                tpot_ms=float(out["tpot_ms"]),
-            )
-            return out
-        finally:
-            with self._inflight_lock:
-                self._inflight -= 1
+        return self._collect_stream(
+            self.serve_stream(prompt, params=params, max_tokens=max_tokens, temperature=temperature)
+        )
 
 
 # ---------------------------------------------------------------------- HTTP Servers
-def _send_json(handler: BaseHTTPRequestHandler, code: int, payload: Any) -> None:
+def _send_json(handler: BaseHTTPRequestHandler, code: int, payload: Any, *, cors: bool = False) -> None:
     body = json.dumps(payload).encode("utf-8")
     handler.send_response(code)
     handler.send_header("Content-Type", "application/json")
     handler.send_header("Content-Length", str(len(body)))
+    if cors:
+        handler.send_header("Access-Control-Allow-Origin", "*")
+        handler.send_header("Access-Control-Allow-Headers", "*")
+        handler.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
     handler.end_headers()
     handler.wfile.write(body)
+
+
+def _begin_sse(handler: BaseHTTPRequestHandler) -> None:
+    handler.send_response(200)
+    handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+    handler.send_header("Cache-Control", "no-cache")
+    handler.send_header("Connection", "close")
+    handler.send_header("Access-Control-Allow-Origin", "*")
+    handler.send_header("Access-Control-Allow-Headers", "*")
+    handler.end_headers()
+
+
+def _send_sse_event(handler: BaseHTTPRequestHandler, payload: dict[str, Any] | str) -> None:
+    data = payload if isinstance(payload, str) else json.dumps(payload)
+    handler.wfile.write(f"data: {data}\n\n".encode())
+    handler.wfile.flush()
 
 
 def _read_json(handler: BaseHTTPRequestHandler) -> dict[str, Any]:
@@ -891,7 +1134,14 @@ class _ControlHandler(BaseHTTPRequestHandler):
             body = _read_json(self)
             st = self.server.state
             if parsed.path == "/deploy":
-                out = st.deploy(files=body.get("files"), package_dir=body.get("package_dir"), regime=body.get("regime"))
+                out = st.deploy(
+                    files=body.get("files"),
+                    package_dir=body.get("package_dir"),
+                    regime=body.get("regime"),
+                    prepare_baseline=bool(body.get("prepare_baseline", True)),
+                )
+            elif parsed.path == "/prepare":
+                out = st.ensure_prepared()
             elif parsed.path == "/target":
                 out = st.set_target(
                     from_telemetry=bool(body.get("from_telemetry", False)),
@@ -958,14 +1208,32 @@ class _ServingHandler(BaseHTTPRequestHandler):
         sys.stderr.write(f"[amberd:serve] {format % args}\n")
         sys.stderr.flush()
 
+    def do_OPTIONS(self) -> None:
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.end_headers()
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         dep = self.server.state.active_deployment
         if parsed.path == "/health":
             if dep is None:
-                _send_json(self, 503, {"ready": False, "state": "idle_no_deployment"})
+                _send_json(self, 503, {"ready": False, "state": "idle_no_deployment"}, cors=True)
             else:
-                _send_json(self, 200, {"ready": True, "model": dep["name"], "revision": dep["revision"]})
+                _send_json(
+                    self,
+                    200,
+                    {
+                        "ready": True,
+                        "model": dep["name"],
+                        "revision": dep["revision"],
+                        "baseline_prepared": self.server.state.baseline_prepared,
+                        "prefix_cache": self.server.state.prefix_cache.stats(),
+                    },
+                    cors=True,
+                )
             return
         if parsed.path == "/v1/models":
             data = []
@@ -973,26 +1241,79 @@ class _ServingHandler(BaseHTTPRequestHandler):
                 data.append(
                     {"id": dep["name"], "object": "model", "owned_by": "amberd", "checkpoint": dep["checkpoint"]}
                 )
-            _send_json(self, 200, {"object": "list", "data": data})
+            _send_json(self, 200, {"object": "list", "data": data}, cors=True)
             return
-        _send_json(self, 404, {"error": f"unknown route {parsed.path}"})
+        _send_json(self, 404, {"error": f"unknown route {parsed.path}"}, cors=True)
 
     def do_POST(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         dep = self.server.state.active_deployment
         if dep is None:
-            _send_json(self, 503, {"error": "no model deployed; deploy via `amber deploy <pkg_dir>`"})
+            _send_json(self, 503, {"error": "no model deployed; deploy via `amber deploy <pkg_dir>`"}, cors=True)
             return
         try:
             body = _read_json(self)
-            max_tokens = int(body.get("max_tokens", 64))
-            temperature = float(body.get("temperature", 0.0))
+            params = SamplingParams.from_dict(body)
+            stream_mode = bool(body.get("stream", False))
+            include_usage = bool((body.get("stream_options") or {}).get("include_usage", False))
             now = int(time.time())
-            req_id = f"cmpl-{uuid.uuid4().hex[:12]}"
 
             if parsed.path == "/v1/completions":
+                req_id = f"cmpl-{uuid.uuid4().hex[:12]}"
                 prompt = body.get("prompt", "")
-                res = self.server.state.serve_completion(prompt, max_tokens=max_tokens, temperature=temperature)
+                if stream_mode:
+                    _begin_sse(self)
+                    last_d: TokenDelta | None = None
+                    try:
+                        for d in self.server.state.serve_stream(prompt, params=params):
+                            last_d = d
+                            if d.text or d.finish_reason is not None:
+                                _send_sse_event(
+                                    self,
+                                    {
+                                        "id": req_id,
+                                        "object": "text_completion",
+                                        "created": now,
+                                        "model": dep["name"],
+                                        "choices": [{"index": 0, "text": d.text, "finish_reason": d.finish_reason}],
+                                    },
+                                )
+                        if include_usage and last_d is not None:
+                            ttft = round(float(last_d.ttft_ms or 0.0), 3)
+                            tpot = round(float(last_d.tpot_ms if last_d.tpot_ms is not None else ttft), 3)
+                            _send_sse_event(
+                                self,
+                                {
+                                    "id": req_id,
+                                    "object": "text_completion",
+                                    "created": now,
+                                    "model": dep["name"],
+                                    "choices": [],
+                                    "usage": {
+                                        "prompt_tokens": last_d.prompt_tokens,
+                                        "completion_tokens": last_d.output_tokens,
+                                        "total_tokens": last_d.prompt_tokens + last_d.output_tokens,
+                                        "prompt_tokens_details": {"cached_tokens": last_d.cached_tokens},
+                                    },
+                                    "amber_metrics": {
+                                        "ttft_ms": ttft,
+                                        "tpot_ms": tpot,
+                                        "cached_tokens": last_d.cached_tokens,
+                                    },
+                                },
+                            )
+                        _send_sse_event(self, "[DONE]")
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    except Exception as exc:
+                        try:
+                            _send_sse_event(self, {"error": f"{type(exc).__name__}: {exc}"})
+                            _send_sse_event(self, "[DONE]")
+                        except Exception:
+                            pass
+                    return
+
+                res = self.server.state.serve_completion(prompt, params=params)
                 _send_json(
                     self,
                     200,
@@ -1012,27 +1333,98 @@ class _ServingHandler(BaseHTTPRequestHandler):
                             "prompt_tokens": res["prompt_tokens"],
                             "completion_tokens": res["output_tokens"],
                             "total_tokens": res["prompt_tokens"] + res["output_tokens"],
+                            "prompt_tokens_details": {"cached_tokens": res.get("cached_tokens", 0)},
                         },
-                        "amber_metrics": {"ttft_ms": res["ttft_ms"], "tpot_ms": res["tpot_ms"]},
+                        "amber_metrics": {
+                            "ttft_ms": res["ttft_ms"],
+                            "tpot_ms": res["tpot_ms"],
+                            "cached_tokens": res.get("cached_tokens", 0),
+                        },
                     },
+                    cors=True,
                 )
                 return
 
             if parsed.path == "/v1/chat/completions":
+                req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
                 messages = body.get("messages", [])
-                res = self.server.state.serve_chat_completion(messages, max_tokens=max_tokens, temperature=temperature)
+                tools = body.get("tools")
+                if stream_mode:
+                    _begin_sse(self)
+                    last_d = None
+                    sent_role = False
+                    try:
+                        for d in self.server.state.serve_chat_stream(messages, params=params, tools=tools):
+                            last_d = d
+                            delta_obj: dict[str, Any] = {}
+                            if not sent_role:
+                                delta_obj["role"] = "assistant"
+                                sent_role = True
+                            if d.text:
+                                delta_obj["content"] = d.text
+                            if delta_obj or d.finish_reason is not None:
+                                _send_sse_event(
+                                    self,
+                                    {
+                                        "id": req_id,
+                                        "object": "chat.completion.chunk",
+                                        "created": now,
+                                        "model": dep["name"],
+                                        "choices": [{"index": 0, "delta": delta_obj, "finish_reason": d.finish_reason}],
+                                    },
+                                )
+                        if include_usage and last_d is not None:
+                            ttft = round(float(last_d.ttft_ms or 0.0), 3)
+                            tpot = round(float(last_d.tpot_ms if last_d.tpot_ms is not None else ttft), 3)
+                            _send_sse_event(
+                                self,
+                                {
+                                    "id": req_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": now,
+                                    "model": dep["name"],
+                                    "choices": [],
+                                    "usage": {
+                                        "prompt_tokens": last_d.prompt_tokens,
+                                        "completion_tokens": last_d.output_tokens,
+                                        "total_tokens": last_d.prompt_tokens + last_d.output_tokens,
+                                        "prompt_tokens_details": {"cached_tokens": last_d.cached_tokens},
+                                    },
+                                    "amber_metrics": {
+                                        "ttft_ms": ttft,
+                                        "tpot_ms": tpot,
+                                        "cached_tokens": last_d.cached_tokens,
+                                    },
+                                },
+                            )
+                        _send_sse_event(self, "[DONE]")
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    except Exception as exc:
+                        try:
+                            _send_sse_event(self, {"error": f"{type(exc).__name__}: {exc}"})
+                            _send_sse_event(self, "[DONE]")
+                        except Exception:
+                            pass
+                    return
+
+                res = self.server.state.serve_chat_completion(messages, params=params, tools=tools)
+                reasoning, content = _split_reasoning(res["text"])
+                msg_obj: dict[str, Any] = {"role": "assistant", "content": content}
+                if reasoning is not None:
+                    msg_obj["reasoning_content"] = reasoning
                 _send_json(
                     self,
                     200,
                     {
-                        "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+                        "id": req_id,
                         "object": "chat.completion",
                         "created": now,
                         "model": dep["name"],
                         "choices": [
                             {
                                 "index": 0,
-                                "message": {"role": "assistant", "content": res["text"]},
+                                "message": msg_obj,
                                 "finish_reason": res.get("finish_reason", "length"),
                             }
                         ],
@@ -1040,15 +1432,23 @@ class _ServingHandler(BaseHTTPRequestHandler):
                             "prompt_tokens": res["prompt_tokens"],
                             "completion_tokens": res["output_tokens"],
                             "total_tokens": res["prompt_tokens"] + res["output_tokens"],
+                            "prompt_tokens_details": {"cached_tokens": res.get("cached_tokens", 0)},
                         },
-                        "amber_metrics": {"ttft_ms": res["ttft_ms"], "tpot_ms": res["tpot_ms"]},
+                        "amber_metrics": {
+                            "ttft_ms": res["ttft_ms"],
+                            "tpot_ms": res["tpot_ms"],
+                            "cached_tokens": res.get("cached_tokens", 0),
+                        },
                     },
+                    cors=True,
                 )
                 return
 
-            _send_json(self, 404, {"error": f"unknown route {parsed.path}"})
+            _send_json(self, 404, {"error": f"unknown route {parsed.path}"}, cors=True)
         except Exception as exc:
-            _send_json(self, 500, {"error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()})
+            _send_json(
+                self, 500, {"error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()}, cors=True
+            )
 
 
 class AmberDaemon:
@@ -1063,10 +1463,13 @@ class AmberDaemon:
         state_dir: str | Path | None = None,
         token: str | None = None,
         initial_package: str | Path | None = None,
+        prepare_baseline: bool = True,
         drift_threshold: float = 0.20,
         min_samples_for_drift: int = 5,
         require_base_hash: bool = True,
         redact_heldout: bool = True,
+        max_batch_size: int | None = None,
+        prefix_cache_size: int = 4,
     ):
         self.host = host
         self.token = token
@@ -1077,6 +1480,8 @@ class AmberDaemon:
             min_samples_for_drift=min_samples_for_drift,
             require_base_hash=require_base_hash,
             redact_heldout=redact_heldout,
+            max_batch_size=max_batch_size,
+            prefix_cache_size=prefix_cache_size,
         )
         self.serve_httpd = _ServingHTTPServer((host, serve_port), self.state)
         actual_serve_port = self.serve_httpd.server_address[1]
@@ -1086,7 +1491,7 @@ class AmberDaemon:
         self.serve_port = actual_serve_port
         self._threads: list[threading.Thread] = []
         if initial_package:
-            self.state.deploy(package_dir=str(initial_package))
+            self.state.deploy(package_dir=str(initial_package), prepare_baseline=prepare_baseline)
 
     def start_background(self) -> None:
         t_serve = threading.Thread(target=self.serve_httpd.serve_forever, daemon=True)
@@ -1096,6 +1501,7 @@ class AmberDaemon:
         self._threads = [t_serve, t_ctrl]
 
     def stop(self) -> None:
+        self.state._stop_scheduler()
         self.ctrl_httpd.shutdown()
         self.serve_httpd.shutdown()
         self.ctrl_httpd.server_close()
@@ -1182,9 +1588,21 @@ class DaemonClient:
         return self._req("GET", "/notes" + q)
 
     def deploy(
-        self, *, files: dict[str, str] | None = None, package_dir: str | None = None, regime: str | None = None
+        self,
+        *,
+        files: dict[str, str] | None = None,
+        package_dir: str | None = None,
+        regime: str | None = None,
+        prepare_baseline: bool = True,
     ) -> dict[str, Any]:
-        return self._req("POST", "/deploy", {"files": files, "package_dir": package_dir, "regime": regime})
+        return self._req(
+            "POST",
+            "/deploy",
+            {"files": files, "package_dir": package_dir, "regime": regime, "prepare_baseline": prepare_baseline},
+        )
+
+    def prepare(self) -> dict[str, Any]:
+        return self._req("POST", "/prepare", {})
 
     def set_target(
         self,
