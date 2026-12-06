@@ -749,6 +749,60 @@ class V011HardeningTests(unittest.TestCase):
                 # Raw completions doesn't hit EOS -> finish_reason="length"
                 cmpl_res = post_serve("/v1/completions", {"prompt": "raw", "max_tokens": 3})
                 self.assertEqual(cmpl_res["choices"][0]["finish_reason"], "length")
+
+                # Runner strips EOS and returns fewer tokens than max_tokens -> finish_reason="stop"
+                early_res = post_serve("/v1/completions", {"prompt": "raw", "max_tokens": 10})
+                self.assertEqual(early_res["choices"][0]["finish_reason"], "stop")
+            finally:
+                daemon.stop()
+
+    def test_chat_template_discovered_from_nested_compat_dir(self):
+        from amberlib.printed import PrintedEngineWorkload
+
+        class _NoTemplateTok:
+            chat_template = None
+            eos_token_id = 42
+
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+                assert self.chat_template and "compat-template" in self.chat_template
+                return f"<compat>{messages[-1]['content']}</compat>"
+
+            def encode(self, text):
+                return [7, 8] if "<compat>" in text else [9, 9]
+
+            def decode(self, ids, skip_special_tokens=True):
+                return f"decoded:{ids}"
+
+        fake_torch = _make_fake_torch()
+        files = _make_toy_package_files()
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.dict(sys.modules, {"torch": fake_torch}),
+            mock.patch("amberlib.engine.DRIFT_LIMIT_PCT", 25.0),
+        ):
+            ckpt_dir = Path(td) / "ckpt"
+            (ckpt_dir / "tokenizer-compat").mkdir(parents=True)
+            (ckpt_dir / "tokenizer-compat" / "chat_template.jinja").write_text(
+                "{{ 'compat-template' }}", encoding="utf-8"
+            )
+            manifest = json.loads(files["manifest.json"])
+            manifest["checkpoint"] = str(ckpt_dir)
+            files["manifest.json"] = json.dumps(manifest)
+
+            daemon = AmberDaemon(
+                host="127.0.0.1",
+                control_port=0,
+                serve_port=0,
+                state_dir=Path(td) / "state",
+            )
+            daemon.start_background()
+            try:
+                ctrl = DaemonClient(f"http://127.0.0.1:{daemon.control_port}")
+                ctrl.deploy(files=files)
+                assert isinstance(daemon.state.workload, PrintedEngineWorkload)
+                daemon.state.workload._tokenizer = _NoTemplateTok()
+                rendered = daemon.state.workload.format_chat([{"role": "user", "content": "hello"}])
+                self.assertEqual(rendered, "<compat>hello</compat>")
             finally:
                 daemon.stop()
 
