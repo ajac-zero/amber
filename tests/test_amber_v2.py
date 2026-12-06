@@ -844,6 +844,7 @@ class V011HardeningTests(unittest.TestCase):
         hk = _HookState()
         with mock.patch.dict(sys.modules, {"torch": fake_torch}):
             _zero_state_inplace([st, hk])
+        assert st.k_cache[0] is not None
         self.assertTrue(st.k_cache[0].zeroed)
         self.assertTrue(st.v_cache["layer0"].zeroed)
         self.assertTrue(st.ssm_state.zeroed)
@@ -858,7 +859,7 @@ class V011HardeningTests(unittest.TestCase):
             def profile(self, *args, **kwargs):
                 raise AssertionError("torch.profiler.profile (CUPTI) must not be attached in-process")
 
-        fake_torch = _make_fake_torch()
+        fake_torch: Any = _make_fake_torch()
         fake_torch.profiler = _BoomProfiler()
 
         class _TinyWorkload:
@@ -866,11 +867,14 @@ class V011HardeningTests(unittest.TestCase):
                 return [(256, 1)]
 
             def timed(self, key):
-                def fn():
-                    pass
+                class _TimedFn:
+                    def __call__(self):
+                        pass
 
-                fn.reset = lambda _n=0: None  # type: ignore[attr-defined]
-                return fn
+                    def reset(self, _n: int = 0):
+                        pass
+
+                return _TimedFn()
 
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(sys.modules, {"torch": fake_torch}):
             eng = Engine(_TinyWorkload(), scratch=td)
