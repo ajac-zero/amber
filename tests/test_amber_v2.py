@@ -806,6 +806,174 @@ class V011HardeningTests(unittest.TestCase):
             finally:
                 daemon.stop()
 
+    def test_zero_state_inplace_generic_attrs_and_hook(self):
+        from amberlib.corpus_nll import _zero_state_inplace
+
+        class _FakeTensor:
+            def __init__(self, is_float: bool):
+                self._is_float = is_float
+                self.zeroed = False
+
+            def is_floating_point(self):
+                return self._is_float
+
+            def is_complex(self):
+                return False
+
+            def zero_(self):
+                self.zeroed = True
+
+        fake_torch = types.SimpleNamespace(Tensor=_FakeTensor)
+
+        class _CustomState:
+            def __init__(self):
+                self.k_cache = [_FakeTensor(True), None]
+                self.v_cache = {"layer0": _FakeTensor(True)}
+                self.ssm_state = _FakeTensor(True)
+                self.pos_gpu = _FakeTensor(False)  # int tensor must NOT be zeroed!
+                self.seq_len = 128
+
+        class _HookState:
+            def __init__(self):
+                self.called = False
+
+            def zero_inplace(self):
+                self.called = True
+
+        st = _CustomState()
+        hk = _HookState()
+        with mock.patch.dict(sys.modules, {"torch": fake_torch}):
+            _zero_state_inplace([st, hk])
+        assert st.k_cache[0] is not None
+        self.assertTrue(st.k_cache[0].zeroed)
+        self.assertTrue(st.v_cache["layer0"].zeroed)
+        self.assertTrue(st.ssm_state.zeroed)
+        self.assertFalse(st.pos_gpu.zeroed)
+        self.assertEqual(st.seq_len, 128)
+        self.assertTrue(hk.called)
+
+    def test_profile_does_not_attach_cupti(self):
+        from amberlib.engine import Engine
+
+        class _BoomProfiler:
+            def profile(self, *args, **kwargs):
+                raise AssertionError("torch.profiler.profile (CUPTI) must not be attached in-process")
+
+        fake_torch: Any = _make_fake_torch()
+        fake_torch.profiler = _BoomProfiler()
+
+        class _TinyWorkload:
+            def keys(self):
+                return [(256, 1)]
+
+            def timed(self, key):
+                class _TimedFn:
+                    def __call__(self):
+                        pass
+
+                    def reset(self, _n: int = 0):
+                        pass
+
+                return _TimedFn()
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(sys.modules, {"torch": fake_torch}):
+            eng = Engine(_TinyWorkload(), scratch=td)
+            rows = eng.profile((256, 1), top=5)
+            self.assertTrue(len(rows) >= 1)
+            self.assertIn("us", rows[0])
+
+    def test_tier_b_loader_releases_old_weights_and_recovers_after_oom(self):
+        from amberlib.printed import PrintedEngineWorkload
+
+        events: list[str] = []
+        fake_torch = _make_fake_torch()
+        files = _make_toy_package_files()
+        files["loader.py"] = """
+def load_weights(*, checkpoint, cache_dir, device="cuda", manifest=None):
+    return {"layout": "base", "bias": 0.0, "tag": "ok"}
+"""
+        files["model.py"] = files["model.py"].replace(
+            "    def rebind(self, kernels, manifest):",
+            "    def close(self):\n        self.closed = True\n\n    def rebind(self, kernels, manifest):",
+        )
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(sys.modules, {"torch": fake_torch}):
+            pkg_dir = Path(td) / "pkg"
+            pkg_dir.mkdir()
+            for k, v in files.items():
+                (pkg_dir / k).write_text(v, encoding="utf-8")
+            w = PrintedEngineWorkload(pkg_dir, repack_cache_dir=Path(td) / "cache")
+            w.setup()
+            orig_runner = w.runner
+            self.assertIsNotNone(orig_runner)
+            orig_runner.close = lambda: setattr(orig_runner, "closed", True)
+
+            # Structural loader that fails with OOM after holding a local object
+            oom_loader = """
+def load_weights(*, checkpoint, cache_dir, device="cuda", manifest=None):
+    partial = [0] * 1024
+    raise RuntimeError("CUDA out of memory while loading new weights")
+"""
+            orig_release = w._release_active_weights
+
+            def _tracked_release():
+                events.append("release")
+                orig_release()
+
+            w._release_active_weights = _tracked_release  # type: ignore[method-assign]
+            with self.assertRaises(RuntimeError):
+                w.apply_bundle({"loader.py": oom_loader})
+
+            # Must have released before loading AND recovered incumbent runner cleanly (never left runner=None!)
+            self.assertGreaterEqual(events.count("release"), 2)
+            self.assertTrue(getattr(orig_runner, "closed", False))
+            self.assertIsNotNone(w.runner)
+            self.assertEqual(w.weights["tag"], "ok")
+
+            # Explicit unmounted guard raises clear RuntimeError, never No module named 'resin'
+            w.runner = None
+            w.engine = None
+            with self.assertRaises(RuntimeError) as ctx:
+                w.timed((256, 1))
+            self.assertIn("not mounted", str(ctx.exception))
+
+    def test_emitted_run_py_does_not_shadow_external_kernels_package(self):
+        from amberlib.printed import PrintedPackage
+
+        with tempfile.TemporaryDirectory() as td:
+            pkg_dir = Path(td) / "pkg"
+            emit_dir = Path(td) / "emitted"
+            ext_dir = Path(td) / "site_ext"
+            pkg_dir.mkdir()
+            ext_dir.mkdir()
+            pure_files = {
+                "manifest.json": json.dumps({"name": "pure_emit_test", "schema_version": 2}),
+                "loader.py": "def load_weights(*, checkpoint, cache_dir, device='cpu', manifest=None): return {}\n",
+                "kernels.py": "LOCAL_KERNELS = True\n",
+                "model.py": "def build_runner(*, weights, kernels, manifest): return object()\n",
+            }
+            for k, v in pure_files.items():
+                (pkg_dir / k).write_text(v, encoding="utf-8")
+            # Simulate HuggingFace's PyPI `kernels` package on sys.path
+            (ext_dir / "kernels.py").write_text("PYPI_KERNELS_SENTINEL = 'from_pypi'\n", encoding="utf-8")
+
+            pkg = PrintedPackage(pkg_dir)
+            pkg.emit(emit_dir)
+
+            # Execute emitted run.py import prelude with ext_dir on sys.path
+            import subprocess
+
+            code = (
+                f"import sys, importlib.util; sys.path.insert(0, {str(ext_dir)!r}); "
+                f"spec = importlib.util.spec_from_file_location('emitted_run', {str(emit_dir / 'run.py')!r}); "
+                "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod); "
+                "assert getattr(mod.kernels, 'LOCAL_KERNELS', False) is True; "
+                "import kernels; assert getattr(kernels, 'PYPI_KERNELS_SENTINEL', None) == 'from_pypi'; "
+                "print('NO_SHADOW_OK')"
+            )
+            proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+            self.assertIn("NO_SHADOW_OK", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -185,27 +185,81 @@ def _acquire_state(runner: Any, batch_size: int = 1):
     raise TypeError("runner must expose _acquire_decode_state(b), new_batch_state(b), or new_state()")
 
 
-def _zero_state_inplace(state: Any) -> None:
-    """Zero KV / recurrent / conv state tensors in place while preserving position and CUDA-graph tensor bindings."""
+def _zero_state_inplace(state: Any, _seen: set[int] | None = None) -> None:
+    """Zero KV / recurrent / conv state tensors in place while preserving positions and CUDA-graph tensor bindings.
+
+    Works generically for any model state structure:
+    - Honors an explicit ``state.zero_inplace()`` hook when present.
+    - Otherwise recursively zeroes floating-point ``torch.Tensor`` fields on the state object (and inside dicts,
+      lists, tuples, or nested state objects), while leaving integer position/slot tensors and scalar metadata intact.
+    """
     import torch
 
-    def _zero_obj(obj: Any) -> None:
+    if _seen is None:
+        _seen = set()
+    oid = id(state)
+    if oid in _seen:
+        return
+    _seen.add(oid)
+
+    def _zero_obj(obj: Any, *, zero_all_tensors: bool = False) -> None:
+        if obj is None or isinstance(obj, (int, float, bool, str, bytes)):
+            return
         if isinstance(obj, torch.Tensor):
-            obj.zero_()
-        elif isinstance(obj, dict):
+            if zero_all_tensors or obj.is_floating_point() or obj.is_complex():
+                obj.zero_()
+            return
+        obj_id = id(obj)
+        if obj_id in _seen:
+            return
+        _seen.add(obj_id)
+        if isinstance(obj, dict):
             for v in obj.values():
-                _zero_obj(v)
+                _zero_obj(v, zero_all_tensors=zero_all_tensors)
         elif isinstance(obj, (list, tuple)):
             for v in obj:
-                _zero_obj(v)
+                _zero_obj(v, zero_all_tensors=zero_all_tensors)
+        elif hasattr(obj, "zero_inplace") and callable(obj.zero_inplace):
+            obj.zero_inplace()
+        elif hasattr(obj, "__dict__") or hasattr(type(obj), "__slots__"):
+            _zero_state_inplace(obj, _seen=_seen)
 
-    if isinstance(state, list):
+    if isinstance(state, (list, tuple)):
         for s in state:
-            _zero_state_inplace(s)
+            _zero_state_inplace(s, _seen=_seen)
         return
-    for attr in ("k", "v", "conv", "rec", "ple_conv", "kv_cache", "cache"):
-        if hasattr(state, attr):
-            _zero_obj(getattr(state, attr))
+    if isinstance(state, dict):
+        for v in state.values():
+            _zero_obj(v)
+        return
+    zero_hook = getattr(state, "zero_inplace", None)
+    if callable(zero_hook):
+        zero_hook()
+        return
+
+    explicit_attrs = {"k", "v", "conv", "rec", "ple_conv", "kv_cache", "cache"}
+    attr_names: list[str] = []
+    if hasattr(state, "__dict__"):
+        attr_names.extend(vars(state).keys())
+    for cls in type(state).__mro__:
+        slots = getattr(cls, "__slots__", ())
+        if isinstance(slots, str):
+            slots = (slots,)
+        for sl in slots:
+            if sl not in ("__dict__", "__weakref__") and sl not in attr_names:
+                attr_names.append(sl)
+    for attr in explicit_attrs:
+        if attr not in attr_names and hasattr(state, attr):
+            attr_names.append(attr)
+
+    for attr in attr_names:
+        if attr.startswith("__"):
+            continue
+        try:
+            val = getattr(state, attr)
+        except Exception:
+            continue
+        _zero_obj(val, zero_all_tensors=(attr in explicit_attrs))
 
 
 def _forward_logits(runner: Any, ids, state: Any, *, logits_for: str):

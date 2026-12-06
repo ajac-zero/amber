@@ -52,18 +52,29 @@ Run directly on any machine with the model's runtime dependencies (e.g. PyTorch/
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import sys
 from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
 
-import kernels  # noqa: E402
-import loader  # noqa: E402
-import model  # noqa: E402
+
+def _load_local_module(name: str, filename: str):
+    """Load an emitted module by file path without adding ROOT to sys.path (avoids shadowing PyPI packages like `kernels`)."""
+    spec = importlib.util.spec_from_file_location(name, ROOT / filename)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load {filename} from {ROOT}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+kernels = _load_local_module("_amber_emitted_kernels", "kernels.py")
+loader = _load_local_module("_amber_emitted_loader", "loader.py")
+model = _load_local_module("_amber_emitted_model", "model.py")
 
 
 def _default_device() -> str:
@@ -583,11 +594,22 @@ class PrintedEngineWorkload:
         self.weights = self._load_weights_cached()
         self._mount_runner()
 
-    def close(self) -> None:
+    def _release_active_weights(self) -> None:
+        """Drop runner, engine, and cached VRAM weight references before a Tier-B reload or recovery."""
         if self.engine is not None:
-            self._drain()
-            self.engine.close()
+            try:
+                self._drain()
+                self.engine.close()
+            except Exception:
+                pass
             self.engine = None
+        if self.runner is not None:
+            close_fn = getattr(self.runner, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
         self.runner = None
         self.model = None
         self.weights = None
@@ -599,9 +621,13 @@ class PrintedEngineWorkload:
             import torch
 
             if torch.cuda.is_available():
+                torch.cuda.synchronize()
                 torch.cuda.empty_cache()
         except Exception:
             pass
+
+    def close(self) -> None:
+        self._release_active_weights()
 
     # ------------------------------------------------------------------ Two-tier bundle reload
     def apply_bundle(self, files: dict[str, str]) -> tuple[Callable[[], None], str]:
@@ -613,10 +639,9 @@ class PrintedEngineWorkload:
         model_changed = new_mods.hashes.get("model.py") != prev_model_hash
         try:
             if tier == "structural":
-                # Drop references to old runner before evicting old VRAM weights
-                self.runner = None
-                self.model = None
+                # Release all old runner/weight VRAM references BEFORE loading new weights to avoid 2x VRAM OOM.
                 prev_weights = None
+                self._release_active_weights()
                 self.weights = self._load_weights_cached()
                 self._mount_runner()
             elif not model_changed:
@@ -631,22 +656,30 @@ class PrintedEngineWorkload:
             else:
                 # model.py changed: rebuild runner cleanly against already-loaded VRAM weights (no class-swap bugs!)
                 self._mount_runner()
-        except Exception:
+        except Exception as exc:
+            import traceback
+
+            # Free any partial tensors still referenced by exception stack frames before restoring incumbent.
+            if exc.__traceback__ is not None:
+                traceback.clear_frames(exc.__traceback__)
             self.package.restore_sources(prev_sources, prev_mods)
             if tier == "structural":
-                self.runner = None
-                self.model = None
-                self.weights = self._load_weights_cached()
+                self._release_active_weights()
+                try:
+                    self.weights = self._load_weights_cached()
+                    self._mount_runner()
+                except Exception:
+                    self._release_active_weights()
+                    raise exc from None
             else:
                 self.weights = prev_weights
-            self._mount_runner()
+                self._mount_runner()
             raise
 
         def restore() -> None:
             self.package.restore_sources(prev_sources, prev_mods)
             if tier == "structural":
-                self.runner = None
-                self.model = None
+                self._release_active_weights()
                 self.weights = self._load_weights_cached()
                 self._mount_runner()
             elif not model_changed:
@@ -808,6 +841,10 @@ class PrintedEngineWorkload:
         temperature: float = 0.0,
     ) -> dict[str, Any]:
         """Run one live serving request and return tokens, text, finish_reason, usage, ttft_ms, tpot_ms."""
+        if self.runner is None and self.engine is None:
+            raise RuntimeError(
+                "Model runner is not mounted (a previous reload failed); call `amber restart` to recover."
+            )
         prompt_ids = self.tokenize(prompt)
         eos_ids = self._eos_token_ids()
         t0 = time.perf_counter()
@@ -945,6 +982,10 @@ class PrintedEngineWorkload:
 
     # ------------------------------------------------------------------ Workload interface
     def forward(self, key: tuple, split: str) -> list:
+        if self.runner is None and self.engine is None:
+            raise RuntimeError(
+                "Model runner is not mounted (a previous reload failed); call `amber restart` to recover."
+            )
         ref = self._external_ref.get((key, split)) or self._ref.get((key, split))
         prompts = self._prompts[(key, split)]
 
@@ -954,6 +995,9 @@ class PrintedEngineWorkload:
                 self._ref[(key, split)] = outs
                 return [o.clone() for o in outs]
             return outs
+
+        if self.engine is None:
+            raise RuntimeError("Model runner has neither teacher_forced() nor a mounted Resin engine.")
 
         import torch
 
@@ -975,9 +1019,15 @@ class PrintedEngineWorkload:
         return outs
 
     def timed(self, key: tuple):
+        if self.runner is None and self.engine is None:
+            raise RuntimeError(
+                "Model runner is not mounted (a previous reload failed); call `amber restart` to recover."
+            )
         prompts = self._prompts[(key, "search")]
         if hasattr(self.runner, "make_timed"):
             return self.runner.make_timed(prompts, self._timed_tokens)
+        if self.engine is None:
+            raise RuntimeError("Model runner has neither make_timed() nor a mounted Resin engine.")
 
         self._drain()
         self._start_batch(prompts, self._timed_tokens)
