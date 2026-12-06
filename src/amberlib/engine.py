@@ -689,6 +689,7 @@ class Engine:
         res.worker_degraded = self.degraded
 
     def _profile_map(self, key: tuple) -> dict[str, list]:
+        """Measure per-op CUDA time using TorchDispatchMode + CUDA Events (never attaches CUPTI in-process)."""
         import collections
 
         import torch
@@ -699,15 +700,60 @@ class Engine:
             reset(6)
         for _ in range(3):
             fn()
-        torch.cuda.synchronize()
-        with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
-            fn()
+        use_cuda = bool(getattr(torch, "cuda", None) and torch.cuda.is_available())
+        if use_cuda:
             torch.cuda.synchronize()
-        agg = collections.defaultdict(lambda: [0.0, 0])
-        for ev in prof.key_averages():
-            if ev.device_time_total > 0:
-                agg[ev.key[:200]][0] += ev.device_time_total
-                agg[ev.key[:200]][1] += ev.count
+
+        agg: dict[str, list[float | int]] = collections.defaultdict(lambda: [0.0, 0])
+        dispatch_mod = None
+        try:
+            from torch.utils._python_dispatch import TorchDispatchMode
+
+            dispatch_mod = TorchDispatchMode
+        except Exception:
+            dispatch_mod = None
+
+        if use_cuda and dispatch_mod is not None:
+            records: list[tuple[str, Any, Any]] = []
+
+            class _CudaEventDispatchMode(dispatch_mod):  # type: ignore[misc,valid-type]
+                def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                    s = torch.cuda.Event(enable_timing=True)
+                    e = torch.cuda.Event(enable_timing=True)
+                    s.record()
+                    out = func(*args, **(kwargs or {}))
+                    e.record()
+                    records.append((str(func)[:200], s, e))
+                    return out
+
+            step_s = torch.cuda.Event(enable_timing=True)
+            step_e = torch.cuda.Event(enable_timing=True)
+            step_s.record()
+            with _CudaEventDispatchMode():
+                fn()
+            step_e.record()
+            torch.cuda.synchronize()
+
+            total_step_us = float(step_s.elapsed_time(step_e)) * 1000.0
+            accounted_us = 0.0
+            for name, s, e in records:
+                us = float(s.elapsed_time(e)) * 1000.0
+                agg[name][0] = float(agg[name][0]) + us
+                agg[name][1] = int(agg[name][1]) + 1
+                accounted_us += us
+            unaccounted = total_step_us - accounted_us
+            if unaccounted > max(50.0, 0.05 * total_step_us):
+                agg["custom_or_triton_or_graph_kernels"][0] = unaccounted
+                agg["custom_or_triton_or_graph_kernels"][1] = 1
+            return dict(agg)
+
+        # Fallback (CPU or mock torch without TorchDispatchMode): time total step without attaching CUPTI
+        t0 = time.perf_counter()
+        fn()
+        if use_cuda:
+            torch.cuda.synchronize()
+        agg["step_total"][0] = (time.perf_counter() - t0) * 1e6
+        agg["step_total"][1] = 1
         return dict(agg)
 
     @staticmethod
